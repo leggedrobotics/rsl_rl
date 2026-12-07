@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import pathlib
 import tempfile
 import torch
 from tensordict import TensorDict
@@ -218,7 +219,8 @@ class TestRNNModelJITExport:
         assert torch.allclose(original_output, jit_output, atol=1e-5), f"JIT stochastic export mismatch for {rnn_type}"
 
     @pytest.mark.parametrize("rnn_type", ["gru", "lstm"])
-    def test_jit_export_sequential_consistency(self, rnn_type: str) -> None:
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+    def test_jit_export_sequential_consistency(self, tmp_path: pathlib.Path, rnn_type: str, dtype: torch.dtype) -> None:
         """JIT model should accumulate hidden state across steps, matching original multi-step behavior."""
         obs = make_obs(1, OBS_DIM)
         model = RNNModel(
@@ -233,9 +235,13 @@ class TestRNNModelJITExport:
             rnn_num_layers=1,
             distribution_cfg={"class_name": "GaussianDistribution", "init_std": 1.0, "std_type": "scalar"},
         )
-        model.eval()
+        model.to(dtype=dtype).eval()
+        obs = obs.to(dtype=dtype)
 
         jit_model = torch.jit.script(model.as_jit())
+        path = tmp_path / "policy.pt"
+        torch.jit.save(jit_model, path)
+        jit_model = torch.jit.load(path)
         jit_model.reset()
         obs_concat = torch.cat([obs[g] for g in model.obs_groups], dim=-1)
 
@@ -243,7 +249,13 @@ class TestRNNModelJITExport:
             original_out = model(obs, stochastic_output=False).detach()
             jit_out = jit_model(obs_concat)
 
-        assert torch.allclose(original_out, jit_out, atol=1e-5), f"JIT sequential mismatch for {rnn_type}"
+            assert torch.allclose(original_out, jit_out, atol=1e-5), f"JIT sequential mismatch for {rnn_type}"
+
+        model.reset()
+        jit_model.reset()
+        original_out = model(obs, stochastic_output=False).detach()
+        jit_out = jit_model(obs_concat)
+        assert torch.allclose(original_out, jit_out, atol=1e-5), f"JIT reset mismatch for {rnn_type}"
 
 
 @pytest.mark.filterwarnings("ignore:.*legacy TorchScript.*:DeprecationWarning")
