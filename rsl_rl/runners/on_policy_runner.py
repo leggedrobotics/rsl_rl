@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import time
 import torch
+from typing import Callable
 
 from rsl_rl.algorithms import PPO
 from rsl_rl.env import VecEnv
@@ -52,6 +53,7 @@ class OnPolicyRunner:
         )
 
         self.current_learning_iteration: int | None = None
+        self.iteration_callbacks: list[Callable[[OnPolicyRunner, int, dict, dict], None]] = []
 
     def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False) -> None:
         """Run the learning loop for the specified number of iterations."""
@@ -120,6 +122,10 @@ class OnPolicyRunner:
                 stop = time.time()
                 learn_time = stop - start
                 self.current_learning_iteration = it
+
+                # Call external functions if registered
+                for callback in self.iteration_callbacks:
+                    callback(self, it, loss_dict, stats_dict)
 
                 # Log information
                 self.logger.log(
