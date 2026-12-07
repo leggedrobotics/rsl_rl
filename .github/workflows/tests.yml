@@ -58,4 +58,4 @@ jobs:
           python -c "import executorch.exir, executorch.runtime"
 
       - name: Run ExecuTorch export tests
-        run: pytest tests/utils/test_executorch_export.py -v --tb=short
+        run: pytest tests/runners/test_on_policy_runner.py -k executorch -v --tb=short
