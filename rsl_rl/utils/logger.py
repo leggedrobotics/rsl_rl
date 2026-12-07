@@ -204,16 +204,16 @@ class Logger:
                         self.writer.add_scalar("Episode/" + key, value, it)  # type: ignore
                         extras_string += f"""{f"Mean episode {key}:":>{pad}} {value:.4f}\n"""
 
+            # Log the latest image of each tag
+            for tag, image in self.images.items():
+                self.writer.add_image(tag, torch.as_tensor(image).cpu().numpy(), it, dataformats="HWC")
+            self.images.clear()
+
             # Log losses and stats
             for key, value in loss_dict.items():
                 self.writer.add_scalar(f"Loss/{key}", value, it)
             for key, value in stats_dict.items():
                 self.writer.add_scalar(key, value, it)
-
-            # Log the latest image of each tag
-            for tag, image in self.images.items():
-                self.writer.add_image(tag, torch.as_tensor(image).cpu().numpy(), it, dataformats="HWC")
-            self.images.clear()
 
             # Log performance
             fps = int(collection_size / (collect_time + learn_time))
