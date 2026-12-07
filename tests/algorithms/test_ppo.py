@@ -430,19 +430,12 @@ class TestPPOLosses:
                 ppo.process_env_step(obs, torch.zeros(num_envs), dones, {})
             ppo.compute_returns(obs)
 
-        seen = {"rows": 0, "zero_rows": 0}
-        compute_loss = ppo.rnd.compute_loss
-
-        def counting_compute_loss(rnd_obs: TensorDict) -> torch.Tensor:
-            rnd_state = ppo.rnd.get_rnd_state(rnd_obs).reshape(-1, obs_dim)
-            seen["rows"] += rnd_state.shape[0]
-            seen["zero_rows"] += int((rnd_state == 0).all(-1).sum())
-            return compute_loss(rnd_obs)
-
-        ppo.rnd.compute_loss = counting_compute_loss  # type: ignore[method-assign]
-        ppo.update()
-        assert seen["zero_rows"] == 0
-        assert seen["rows"] == num_envs * num_steps
+        inputs = []
+        with ppo.rnd.predictor.register_forward_pre_hook(lambda _, args: inputs.append(args[0])):
+            ppo.update()
+        states = torch.cat(inputs).reshape(-1, obs_dim)
+        assert states.shape[0] == num_envs * num_steps
+        assert not (states == 0).all(dim=-1).any()
 
     @pytest.mark.parametrize("advantage, ratio, expected", [(1.0, 1.5, -1.2), (-1.0, 0.5, 0.8), (1.0, 0.5, -0.5)])
     def test_surrogate_loss_clipping(self, advantage: float, ratio: float, expected: float) -> None:
