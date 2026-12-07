@@ -147,11 +147,13 @@ class RandomNetworkDistillation(nn.Module):
 
         return intrinsic_reward
 
-    def compute_loss(self, obs: TensorDict) -> torch.Tensor:
-        """Compute the predictor loss (MSE between predicted and target embeddings)."""
+    def compute_loss(self, obs: TensorDict, masks: torch.Tensor | None = None) -> torch.Tensor:
+        """Compute the predictor loss on valid observations when masks are provided."""
         # Prepare the RND state; normalizer statistics are not updated here
         with torch.no_grad():
             rnd_state = self.get_rnd_state(obs)
+            if masks is not None:
+                rnd_state = rnd_state[masks]
             rnd_state = self.state_normalizer(rnd_state)
         # Predictor is trainable, target is frozen
         predicted_embedding = self.predictor(rnd_state)
