@@ -51,9 +51,7 @@ class OnPolicyRunner:
             device=self.device,
         )
 
-        self.current_learning_iteration = 0
-        # Whether current_learning_iteration refers to an already completed iteration (after learn() or load())
-        self._iteration_completed = False
+        self.current_learning_iteration: int | None = None
 
     def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False) -> None:
         """Run the learning loop for the specified number of iterations."""
@@ -82,8 +80,7 @@ class OnPolicyRunner:
         self.logger.init_logging_writer()
 
         # Start training
-        # Continue after the last completed iteration instead of re-running it (e.g. when resuming from model_N.pt)
-        start_it = self.current_learning_iteration + 1 if self._iteration_completed else self.current_learning_iteration
+        start_it = 0 if self.current_learning_iteration is None else self.current_learning_iteration + 1
         total_it = start_it + num_learning_iterations
         try:
             for it in range(start_it, total_it):
@@ -123,7 +120,6 @@ class OnPolicyRunner:
                 stop = time.time()
                 learn_time = stop - start
                 self.current_learning_iteration = it
-                self._iteration_completed = True
 
                 # Log information
                 self.logger.log(
@@ -141,7 +137,7 @@ class OnPolicyRunner:
                     self.save(os.path.join(self.logger.log_dir, f"model_{it}.pt"))  # type: ignore
 
             # Save the final model after training
-            if self.logger.writer is not None:
+            if self.logger.writer is not None and self.current_learning_iteration is not None:
                 self.save(os.path.join(self.logger.log_dir, f"model_{self.current_learning_iteration}.pt"))  # type: ignore
 
         except BaseException:
@@ -163,7 +159,7 @@ class OnPolicyRunner:
         saved_dict["infos"] = infos
         torch.save(saved_dict, path)
         # Upload model to external logging services
-        self.logger.save_model(path, self.current_learning_iteration)
+        self.logger.save_model(path, self.current_learning_iteration)  # type: ignore
 
     def load(
         self, path: str, load_cfg: dict | None = None, strict: bool = True, map_location: str | None = None
@@ -181,7 +177,6 @@ class OnPolicyRunner:
         load_iteration = self.alg.load(loaded_dict, load_cfg, strict)
         if load_iteration:
             self.current_learning_iteration = loaded_dict["iter"]
-            self._iteration_completed = True
         return loaded_dict["infos"]
 
     def get_inference_policy(self, device: str | None = None) -> MLPModel:
