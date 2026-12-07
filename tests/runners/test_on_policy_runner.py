@@ -148,9 +148,9 @@ class TestRunnerConstruction:
         assert runner.alg.critic is not None
 
     def test_runner_sets_initial_iteration(self) -> None:
-        """Initial learning iteration should be zero."""
+        """A fresh runner has no completed iteration."""
         runner = _build_runner()
-        assert runner.current_learning_iteration == 0
+        assert runner.current_learning_iteration is None
 
 
 class TestLearnLoop:
@@ -175,14 +175,29 @@ class TestLearnLoop:
 class TestSaveLoad:
     """Tests for checkpoint save and load."""
 
-    def test_save_creates_file(self) -> None:
-        """save() should create a checkpoint file at the given path."""
-        runner = _build_runner()
+    def test_resume_from_checkpoint_saved_before_training(self, tmp_path: pathlib.Path) -> None:
+        """A manual checkpoint can be saved and resumed before any iterations have completed."""
+        runner = _build_runner(log_dir=str(tmp_path))
+        runner.learn(num_learning_iterations=0)
+        assert not list(tmp_path.glob("*.pt"))
+
+        path = str(tmp_path / "pretraining.pt")
+        runner.save(path)
+        resumed = _build_runner()
+        resumed.load(path)
+        assert resumed.current_learning_iteration is None
+        resumed.learn(num_learning_iterations=1)
+        assert resumed.current_learning_iteration == 0
+
+    def test_resume_from_first_automatic_checkpoint(self, tmp_path: pathlib.Path) -> None:
+        """The checkpoint for completed iteration zero resumes at iteration one."""
+        runner = _build_runner(log_dir=str(tmp_path))
         runner.learn(num_learning_iterations=1)
-        with tempfile.NamedTemporaryFile(suffix=".pt") as f:
-            runner.save(f.name)
-            data = torch.load(f.name, weights_only=False, map_location="cpu")
-            assert "iter" in data
+        resumed = _build_runner()
+        resumed.load(str(tmp_path / "model_0.pt"))
+        assert resumed.current_learning_iteration == 0
+        resumed.learn(num_learning_iterations=1)
+        assert resumed.current_learning_iteration == 1
 
     @pytest.mark.parametrize("model_type", ["mlp", "rnn", "cnn"])
     def test_load_restores_parameters(self, model_type: str) -> None:
@@ -217,6 +232,25 @@ class TestSaveLoad:
 
             runner.load(f.name)
             assert runner.current_learning_iteration == saved_iter
+
+    def test_resume_continues_after_saved_iteration(self, tmp_path: pathlib.Path) -> None:
+        """Resuming from a checkpoint should not re-run the saved iteration."""
+        runner = _build_runner()
+        runner.learn(num_learning_iterations=3)  # iterations 0, 1, 2
+        path = str(tmp_path / "model_2.pt")
+        runner.save(path)
+        resumed = _build_runner()
+        resumed.load(path)
+        assert resumed.current_learning_iteration == 2
+        resumed.learn(num_learning_iterations=2)  # iterations 3, 4
+        assert resumed.current_learning_iteration == 4
+
+    def test_consecutive_learn_calls_do_not_repeat_iterations(self) -> None:
+        """Calling learn() twice should continue the iteration count."""
+        runner = _build_runner()
+        runner.learn(num_learning_iterations=2)  # iterations 0, 1
+        runner.learn(num_learning_iterations=2)  # iterations 2, 3
+        assert runner.current_learning_iteration == 3
 
     def test_load_restores_normalization_stats(self) -> None:
         """Running-mean stats should be identical after save and load."""
