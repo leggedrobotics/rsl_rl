@@ -10,7 +10,7 @@ Installing RSL-RL as a dependency
 
 .. code-block:: bash
 
-   pip install git+https://github.com/leggedrobotics/rsl_rl.git@extras
+   pip install rsl-rl-lib-extras
 
 Installing RSL-RL for development
 ---------------------------------

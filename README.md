@@ -1,9 +1,9 @@
 # RSL-RL
 
 **RSL-RL** is a GPU-accelerated, lightweight learning library for robotics research. Its compact design allows
-researchers to prototype and test new ideas without the overhead of modifying large, complex libraries. RSL-RL supports
-multi-GPU training and features common algorithms for robot learning. The core library, without the additional features
-of this branch, is also available via [PyPI](https://pypi.org/project/rsl-rl-lib/).
+researchers to prototype and test new ideas without the overhead of modifying large, complex libraries. RSL-RL can also
+be used out-of-the-box by installing it via [PyPI](https://pypi.org/project/rsl-rl-lib-extras/), supports multi-GPU
+training, and features common algorithms for robot learning.
 
 ## Additional Features
 
@@ -36,7 +36,7 @@ Isaac Lab). If so, make sure to activate it before installing RSL-RL.
 ### Installing RSL-RL as a dependency
 
 ```bash
-pip install git+https://github.com/leggedrobotics/rsl_rl.git@extras
+pip install rsl-rl-lib-extras
 ```
 
 ### Installing RSL-RL for development

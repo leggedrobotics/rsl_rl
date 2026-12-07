@@ -31,13 +31,13 @@ RSL-RL Documentation
    :caption: Project Links
 
    GitHub Repository <https://github.com/leggedrobotics/rsl_rl>
-   PyPI Package (Core Library) <https://pypi.org/project/rsl-rl-lib/>
+   PyPI Package (Extras) <https://pypi.org/project/rsl-rl-lib-extras/>
    Main Documentation <https://leggedrobotics.github.io/rsl_rl/>
 
 **RSL-RL** is a GPU-accelerated, lightweight learning library for robotics research. Its compact design allows
-researchers to prototype and test new ideas without the overhead of modifying large, complex libraries. RSL-RL supports
-multi-GPU training and features common algorithms for robot learning. The core library, without the additional features
-of this branch, is also available via `PyPI <https://pypi.org/project/rsl-rl-lib/>`_.
+researchers to prototype and test new ideas without the overhead of modifying large, complex libraries. RSL-RL can also
+be used out-of-the-box by installing it via `PyPI <https://pypi.org/project/rsl-rl-lib-extras/>`_, supports multi-GPU
+training, and features common algorithms for robot learning.
 
 Additional Features
 -------------------
