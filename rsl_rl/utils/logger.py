@@ -206,7 +206,10 @@ class Logger:
 
             # Log the latest image of each tag
             for tag, image in self.images.items():
-                self.writer.add_image(tag, torch.as_tensor(image).cpu().numpy(), it, dataformats="HWC")
+                image = torch.as_tensor(image).cpu()
+                if image.is_floating_point():
+                    image = image.float()
+                self.writer.add_image(tag, image.numpy(), it, dataformats="HWC")
             self.images.clear()
 
             # Log losses and stats

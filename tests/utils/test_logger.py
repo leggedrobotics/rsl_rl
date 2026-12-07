@@ -166,15 +166,21 @@ def test_step_metrics_accumulate_over_completed_episodes(tmp_path: pathlib.Path)
 def test_latest_image_of_each_tag_is_logged_once(tmp_path: pathlib.Path) -> None:
     """Only the latest image of each tag is logged, once, at the next iteration."""
     logger = _make_logger(tmp_path)
-    first, latest = torch.zeros(2, 3, 3), torch.ones(2, 3, 3)
+    first = torch.zeros(2, 3, 3)
+    latest = torch.full((2, 3, 3), 0.5, dtype=torch.bfloat16)
+    pixels = torch.full((2, 3, 3), 255, dtype=torch.uint8)
     logger.process_env_step(torch.zeros(1), {"images": {"Metrics/grid": first}}, {})
-    logger.process_env_step(torch.zeros(1), {"images": {"Metrics/grid": latest}}, {})
+    logger.process_env_step(torch.zeros(1), {"images": {"Metrics/grid": latest, "Metrics/pixels": pixels}}, {})
 
     _log(logger, 0)
     _log(logger, 1)
 
-    assert [(tag, it) for tag, _, it in logger.writer.images] == [("Metrics/grid", 0)]
-    np.testing.assert_array_equal(logger.writer.images[0][1], latest.numpy())
+    assert [(tag, it) for tag, _, it in logger.writer.images] == [("Metrics/grid", 0), ("Metrics/pixels", 0)]
+    grid_image, pixel_image = (image for _, image, _ in logger.writer.images)
+    assert grid_image.dtype == np.float32
+    assert pixel_image.dtype == np.uint8
+    np.testing.assert_array_equal(grid_image, latest.float().numpy())
+    np.testing.assert_array_equal(pixel_image, pixels.numpy())
 
 
 class TestTimeSeries:
