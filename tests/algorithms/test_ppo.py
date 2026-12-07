@@ -106,6 +106,22 @@ def _build_ppo_with_shared_cnn() -> PPO:
     return PPO(actor, critic, storage, learning_rate=1e-3)
 
 
+class TestObservationRecording:
+    """Tests for recording the observations of each step."""
+
+    def test_env_may_overwrite_observations_in_place(self) -> None:
+        """Verify the storage keeps each step's observations when the environment reuses its buffers."""
+        ppo, obs = _build_ppo()
+        with torch.no_grad():
+            for step in range(NUM_STEPS):
+                obs["policy"].fill_(step)
+                ppo.act(obs)
+                obs["policy"].fill_(-1.0)
+                ppo.process_env_step(obs, torch.zeros(NUM_ENVS), torch.zeros(NUM_ENVS), {})
+        expected = torch.arange(NUM_STEPS, dtype=torch.float).view(-1, 1, 1).expand(-1, NUM_ENVS, OBS_DIM)
+        torch.testing.assert_close(ppo.storage.observations["policy"], expected)
+
+
 class TestGAEComputation:
     """Tests for generalized advantage estimation in ``compute_returns``."""
 

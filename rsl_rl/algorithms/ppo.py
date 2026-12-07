@@ -137,7 +137,7 @@ class PPO:
         self.transition.actions_log_prob = self.actor.get_output_log_prob(self.transition.actions).detach()  # type: ignore
         self.transition.distribution_params = tuple(p.detach() for p in self.actor.output_distribution_params)
         # Record observations before env.step()
-        self.transition.observations = obs
+        self.storage.add_observations(obs)
         return self.transition.actions  # type: ignore
 
     def process_env_step(

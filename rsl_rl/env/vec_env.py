@@ -85,9 +85,8 @@ class VecEnv(ABC):
             `rsl_rl/utils/utils.py`, which provides detailed information on the expected configuration.
 
             .. note::
-                Do not modify the TensorDict or tensors returned by the previous `step()` call in place. The algorithm
-                retains that observation reference until `process_env_step()` copies it into rollout storage after this
-                method returns.
+                The environment may return its own observation buffers and overwrite them in place on the next
+                `step()` call. Algorithms copy the observations they keep before stepping the environment.
 
         Extras:
             The extras dictionary provides additional transition data and optional metrics for logging. rsl_rl uses
