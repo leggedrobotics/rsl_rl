@@ -131,7 +131,8 @@ class _TorchGRUModel(nn.Module):
             self.deterministic_output = nn.Identity()
         self.rnn.cpu()
         self.register_buffer(
-            "hidden_state", self.rnn.weight_ih_l0.new_zeros((self.rnn.num_layers, 1, self.rnn.hidden_size))
+            "hidden_state",
+            self.rnn.weight_ih_l0.new_zeros((self.rnn.num_layers, 1, self.rnn.hidden_size)),  # type: ignore
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -163,10 +164,12 @@ class _TorchLSTMModel(nn.Module):
         else:
             self.deterministic_output = nn.Identity()
         self.register_buffer(
-            "hidden_state", self.rnn.weight_ih_l0.new_zeros((self.rnn.num_layers, 1, self.rnn.hidden_size))
+            "hidden_state",
+            self.rnn.weight_ih_l0.new_zeros((self.rnn.num_layers, 1, self.rnn.hidden_size)),  # type: ignore
         )
         self.register_buffer(
-            "cell_state", self.rnn.weight_ih_l0.new_zeros((self.rnn.num_layers, 1, self.rnn.hidden_size))
+            "cell_state",
+            self.rnn.weight_ih_l0.new_zeros((self.rnn.num_layers, 1, self.rnn.hidden_size)),  # type: ignore
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

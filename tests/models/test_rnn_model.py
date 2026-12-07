@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import pathlib
 import tempfile
 import torch
 from tensordict import TensorDict
@@ -219,7 +220,7 @@ class TestRNNModelJITExport:
 
     @pytest.mark.parametrize("rnn_type", ["gru", "lstm"])
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-    def test_jit_export_sequential_consistency(self, rnn_type: str, dtype: torch.dtype) -> None:
+    def test_jit_export_sequential_consistency(self, tmp_path: pathlib.Path, rnn_type: str, dtype: torch.dtype) -> None:
         """JIT model should accumulate hidden state across steps, matching original multi-step behavior."""
         obs = make_obs(1, OBS_DIM)
         model = RNNModel(
@@ -238,9 +239,9 @@ class TestRNNModelJITExport:
         obs = obs.to(dtype=dtype)
 
         jit_model = torch.jit.script(model.as_jit())
-        with tempfile.NamedTemporaryFile(suffix=".pt") as f:
-            jit_model.save(f.name)
-            jit_model = torch.jit.load(f.name)
+        path = tmp_path / "policy.pt"
+        torch.jit.save(jit_model, path)
+        jit_model = torch.jit.load(path)
         jit_model.reset()
         obs_concat = torch.cat([obs[g] for g in model.obs_groups], dim=-1)
 
