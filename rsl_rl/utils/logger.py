@@ -155,6 +155,19 @@ class Logger:
         for buffer, values in zip(buffers, sums[:, done_masks].cpu().tolist()):
             buffer.extend(values)
 
+    def _mean_ep_extras(self) -> dict[str, float]:
+        """Return the mean of each episode extra over the collected steps, reading all means with one device sync."""
+        keys = list(dict.fromkeys(key for ep_info in self.ep_extras for key in ep_info))
+        means = [
+            torch.cat([
+                torch.as_tensor(ep_info[key], dtype=torch.float, device=self.device).reshape(-1)
+                for ep_info in self.ep_extras
+                if key in ep_info
+            ]).mean()
+            for key in keys
+        ]
+        return dict(zip(keys, torch.stack(means).tolist()))
+
     def log(
         self,
         it: int,
@@ -183,20 +196,7 @@ class Logger:
             # Log episode extras
             extras_string = ""
             if self.ep_extras:
-                # Iterate over all keys in the episode info dictionary
-                for key in dict.fromkeys(k for ep_info in self.ep_extras for k in ep_info):
-                    infotensor = torch.tensor([], device=self.device)
-                    # Iterate over all steps
-                    for ep_info in self.ep_extras:
-                        # Handle missing, scalar, and zero dimensional tensors
-                        if key not in ep_info:
-                            continue
-                        if not isinstance(ep_info[key], torch.Tensor):
-                            ep_info[key] = torch.Tensor([ep_info[key]])
-                        if len(ep_info[key].shape) == 0:
-                            ep_info[key] = ep_info[key].unsqueeze(0)
-                        infotensor = torch.cat((infotensor, ep_info[key].to(self.device)))
-                    value = torch.mean(infotensor)
+                for key, value in self._mean_ep_extras().items():
                     if "/" in key:
                         self.writer.add_scalar(key, value, it)  # type: ignore
                         extras_string += f"""{f"{key}:":>{pad}} {value:.4f}\n"""

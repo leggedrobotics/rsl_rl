@@ -163,6 +163,21 @@ def test_step_metrics_accumulate_over_completed_episodes(tmp_path: pathlib.Path)
     torch.testing.assert_close(logger.cur_step_sums["Custom/total"], torch.zeros(2))
 
 
+def test_episode_extras_are_averaged_over_steps(tmp_path: pathlib.Path) -> None:
+    """Each episode extra is logged as a float, the mean of its values over the steps that report it."""
+    logger = _make_logger(tmp_path, num_envs=2)
+    logger.process_env_step(torch.zeros(2), {"log": {"Metrics/a": 1.0, "Metrics/b": torch.tensor([2.0, 4.0])}}, {})
+    logger.process_env_step(
+        torch.zeros(2), {"log": {"Metrics/a": torch.tensor(3), "Metrics/c": torch.tensor(True)}}, {}
+    )
+
+    _log(logger, 0)
+
+    scalars = {tag: logger.writer.scalars[tag] for tag in ("Metrics/a", "Metrics/b", "Metrics/c")}
+    assert scalars == {"Metrics/a": 2.0, "Metrics/b": 3.0, "Metrics/c": 1.0}
+    assert all(type(value) is float for value in scalars.values())
+
+
 def test_latest_image_of_each_tag_is_logged_once(tmp_path: pathlib.Path) -> None:
     """Only the latest image of each tag is logged, once, at the next iteration."""
     logger = _make_logger(tmp_path)
