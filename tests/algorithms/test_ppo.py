@@ -8,12 +8,13 @@
 from __future__ import annotations
 
 import copy
+import tempfile
 import torch
 from tensordict import TensorDict
 
 import pytest
 
-from rsl_rl.algorithms.ppo import PPO
+from rsl_rl.algorithms.ppo import PPO, _normalize_advantages
 from rsl_rl.models import CNNModel, MLPModel, RNNModel
 from rsl_rl.storage import RolloutStorage
 from tests.conftest import make_obs
@@ -31,6 +32,23 @@ RND_CFG = {
     "weight": 2.0,
     "weight_schedule": {"mode": "step", "final_step": 4, "final_value": 0.25},
 }
+
+
+def _check_distributed_advantages(rank: int, init_file: str) -> None:
+    torch.distributed.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=2)
+    try:
+        advantages = torch.tensor([0.0, 1.0]) if rank == 0 else torch.tensor([4.0, 5.0])
+        all_advantages = torch.tensor([0.0, 1.0, 4.0, 5.0])
+        expected = (advantages - all_advantages.mean()) / (all_advantages.std() + 1e-8)
+        torch.testing.assert_close(_normalize_advantages(advantages, True), expected)
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_advantage_normalization_uses_all_ranks() -> None:
+    """Normalize advantages over both learners rather than once per learner."""
+    with tempfile.TemporaryDirectory() as directory:
+        torch.multiprocessing.spawn(_check_distributed_advantages, args=(f"{directory}/group",), nprocs=2)
 
 
 def _make_actor(obs: TensorDict, obs_groups: dict, num_actions: int = 4, **kwargs: object) -> MLPModel:
