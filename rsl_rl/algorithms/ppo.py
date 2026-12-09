@@ -195,8 +195,8 @@ class PPO:
         # Compute the advantages
         st.advantages = st.returns - st.values
         # Normalize the advantages if per minibatch normalization is not used
-        if not self.normalize_advantage_per_mini_batch and st.advantages.numel() > 1:
-            st.advantages = (st.advantages - st.advantages.mean()) / (st.advantages.std() + 1e-8)
+        if not self.normalize_advantage_per_mini_batch:
+            st.advantages = _normalize_advantages(st.advantages, self.is_multi_gpu)
 
     def update(self) -> tuple[dict[str, float], dict[str, float]]:
         """Run optimization epochs over stored batches and return mean losses and statistics."""
@@ -219,9 +219,9 @@ class PPO:
             original_batch_size = batch.observations.batch_size[0]
 
             # Check if we should normalize advantages per mini-batch
-            if self.normalize_advantage_per_mini_batch and batch.advantages.numel() > 1:
+            if self.normalize_advantage_per_mini_batch:
                 with torch.no_grad():
-                    batch.advantages = (batch.advantages - batch.advantages.mean()) / (batch.advantages.std() + 1e-8)  # type: ignore
+                    batch.advantages = _normalize_advantages(batch.advantages, self.is_multi_gpu)
 
             # Perform symmetric augmentation if enabled
             if self.symmetry:
@@ -504,3 +504,20 @@ class PPO:
             params = chain(params, self.rnd.parameters())
         # Average the gradients across all GPUs in bounded buckets
         reduce_gradients_in_buckets(params, self.gpu_world_size, self.grad_reduce_bucket_mb)
+
+
+def _normalize_advantages(advantages: torch.Tensor, distributed: bool) -> torch.Tensor:
+    if not distributed and advantages.numel() <= 1:
+        return advantages
+    count_and_sum = torch.stack((advantages.new_tensor(advantages.numel()), advantages.sum()))
+    if distributed:
+        torch.distributed.all_reduce(count_and_sum)
+    count, total = count_and_sum
+    if distributed and count <= 1:
+        return advantages
+    mean = total / count
+    squared_error = (advantages - mean).square().sum()
+    if distributed:
+        torch.distributed.all_reduce(squared_error)
+    std = torch.sqrt(squared_error / (count - 1))
+    return (advantages - mean) / (std + 1e-8)
