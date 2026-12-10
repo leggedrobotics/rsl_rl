@@ -50,6 +50,7 @@ class Logger:
 
         # Create buffers
         self.ep_extras = []
+        self.images: dict[str, torch.Tensor] = {}
         self.step_buffers: dict[str, deque] = {}
         self.length_buffer = deque(maxlen=100)
         self.cur_step_sums: dict[str, torch.Tensor] = {}
@@ -126,6 +127,7 @@ class Logger:
                     key: value.detach().clone() if isinstance(value, torch.Tensor) else value
                     for key, value in episode.items()
                 })
+            self.images.update(extras.get("images", {}))
 
             # Update step stats and episode length
             for key, value in step_dict.items():
@@ -203,6 +205,14 @@ class Logger:
                     else:
                         self.writer.add_scalar("Episode/" + key, value, it)  # type: ignore
                         extras_string += f"""{f"Mean episode {key}:":>{pad}} {value:.4f}\n"""
+
+            # Log the latest image of each tag
+            for tag, image in self.images.items():
+                image = torch.as_tensor(image).cpu()
+                if image.is_floating_point():
+                    image = image.float()
+                self.writer.add_image(tag, image.numpy(), it, dataformats="HWC")
+            self.images.clear()
 
             # Log losses and stats
             for key, value in loss_dict.items():
