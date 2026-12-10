@@ -202,16 +202,41 @@ def test_episode_metrics_snapshot_reused_environment_buffers(tmp_path: pathlib.P
     """Delayed logging retains each step's values when the environment reuses its storage."""
     logger = _make_logger(tmp_path)
     values = torch.tensor([1.0, 3.0], requires_grad=True)
-    info = {"reward": values, "number": 2.0}
-    logger.process_env_step(torch.zeros(1), {extras_key: info}, {})
+    first = torch.tensor(2.0, requires_grad=True)
+    second = torch.tensor(4.0, requires_grad=True)
+    precise = torch.tensor(1.0 + 2**-40, dtype=torch.float64)
+    count = torch.tensor(7, dtype=torch.int64)
+    info = {"reward": values, "number": 2.0, "first": first, "second": second, "precise": precise, "count": count}
+    extras = {extras_key: info}
+    if extras_key == "episode":
+        extras["log"] = {"not_selected": torch.tensor(99.0)}
+    logger.process_env_step(torch.zeros(1), extras, {})
     captured = logger.ep_extras[0]["reward"]
+    assert list(logger.ep_extras[0]) == list(info)
     with torch.no_grad():
         values.fill_(9.0)
+        first.fill_(6.0)
+        second.fill_(8.0)
+        precise.fill_(3.0)
+        count.fill_(11)
     info["number"] = 10.0
-    logger.process_env_step(torch.zeros(1), {extras_key: info}, {})
+    for key, expected in {
+        "first": torch.tensor(2.0),
+        "second": torch.tensor(4.0),
+        "precise": torch.tensor(1.0 + 2**-40, dtype=torch.float64),
+        "count": torch.tensor(7, dtype=torch.int64),
+    }.items():
+        saved = logger.ep_extras[0][key]
+        torch.testing.assert_close(saved, expected, rtol=0, atol=0)
+        assert not saved.requires_grad
+    logger.process_env_step(torch.zeros(1), extras, {})
     _log(logger, 0)
     assert logger.writer.scalars["Episode/reward"] == 5.5
     assert logger.writer.scalars["Episode/number"] == 6.0
+    assert logger.writer.scalars["Episode/first"] == 4.0
+    assert logger.writer.scalars["Episode/second"] == 6.0
+    assert logger.writer.scalars["Episode/count"] == 9.0
+    assert "Episode/not_selected" not in logger.writer.scalars
     assert not captured.requires_grad
     torch.testing.assert_close(captured, torch.tensor([1.0, 3.0]))
     assert info["number"] == 10.0
