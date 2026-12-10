@@ -121,10 +121,20 @@ class Logger:
     ) -> None:
         """Add metrics from the environment step to the buffers."""
         if self.writer is not None:
-            if "episode" in extras:
-                self.ep_extras.append(extras["episode"])
-            elif "log" in extras:
-                self.ep_extras.append(extras["log"])
+            if "episode" in extras or "log" in extras:
+                episode = dict(extras["episode"] if "episode" in extras else extras["log"])
+                scalar_groups: dict[tuple[torch.device, torch.dtype], list[tuple[str, torch.Tensor]]] = {}
+                for key, value in episode.items():
+                    if isinstance(value, torch.Tensor):
+                        if value.ndim == 0 and value.layout == torch.strided and not value.is_quantized:
+                            scalar_groups.setdefault((value.device, value.dtype), []).append((key, value))
+                        else:
+                            episode[key] = value.detach().clone()
+                for group in scalar_groups.values():
+                    keys, values = zip(*group)
+                    with torch.no_grad():
+                        episode.update(zip(keys, torch.stack(values).unbind()))
+                self.ep_extras.append(episode)
             self.images.update(extras.get("images", {}))
 
             # Update step stats and episode length
