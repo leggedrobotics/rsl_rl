@@ -155,19 +155,6 @@ class Logger:
         for buffer, values in zip(buffers, sums[:, done_masks].cpu().tolist()):
             buffer.extend(values)
 
-    def _mean_ep_extras(self) -> dict[str, float]:
-        """Return the mean of each episode extra over the collected steps, reading all means with one device sync."""
-        keys = list(dict.fromkeys(key for ep_info in self.ep_extras for key in ep_info))
-        means = [
-            torch.cat([
-                torch.as_tensor(ep_info[key], dtype=torch.float, device=self.device).reshape(-1)
-                for ep_info in self.ep_extras
-                if key in ep_info
-            ]).mean()
-            for key in keys
-        ]
-        return dict(zip(keys, torch.stack(means).tolist()))
-
     def log(
         self,
         it: int,
@@ -195,8 +182,17 @@ class Logger:
 
             # Log episode extras
             extras_string = ""
-            if self.ep_extras:
-                for key, value in self._mean_ep_extras().items():
+            episode_keys = dict.fromkeys(key for ep_info in self.ep_extras for key in ep_info)
+            if episode_keys:
+                episode_means = []
+                for key in episode_keys:
+                    values = [
+                        torch.as_tensor(ep_info[key], dtype=torch.float, device=self.device).reshape(-1)
+                        for ep_info in self.ep_extras
+                        if key in ep_info
+                    ]
+                    episode_means.append(torch.cat(values).mean())
+                for key, value in zip(episode_keys, torch.stack(episode_means).tolist()):
                     if "/" in key:
                         self.writer.add_scalar(key, value, it)  # type: ignore
                         extras_string += f"""{f"{key}:":>{pad}} {value:.4f}\n"""

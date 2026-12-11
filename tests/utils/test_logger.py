@@ -163,6 +163,16 @@ def test_step_metrics_accumulate_over_completed_episodes(tmp_path: pathlib.Path)
     torch.testing.assert_close(logger.cur_step_sums["Custom/total"], torch.zeros(2))
 
 
+def test_empty_episode_extras_are_skipped(tmp_path: pathlib.Path) -> None:
+    """Logging continues when the environment reports an empty extras dictionary."""
+    logger = _make_logger(tmp_path)
+    logger.process_env_step(torch.zeros(1), {"log": {}}, {})
+
+    _log(logger, 0)
+
+    assert "Performance/steps_per_second" in logger.writer.tags
+
+
 def test_episode_extras_are_averaged_over_steps(tmp_path: pathlib.Path) -> None:
     """Each episode extra is logged as a float, the mean of its values over the steps that report it."""
     logger = _make_logger(tmp_path, num_envs=2)
