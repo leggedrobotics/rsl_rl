@@ -614,11 +614,11 @@ class TestCudaGraph:
             results = []
             for ppo in (eager, graph):
                 torch.manual_seed(iteration)
-                with torch.no_grad():
+                with torch.inference_mode():
                     for _ in range(NUM_STEPS):
                         ppo.act(obs)
                         ppo.process_env_step(obs, rewards, torch.zeros(NUM_ENVS, device="cuda"), {})
-                ppo.compute_returns(obs)
+                    ppo.compute_returns(obs)
                 results.append(ppo.update())
             (eager_losses, eager_stats), (graph_losses, graph_stats) = results
             assert graph_losses == pytest.approx(eager_losses, rel=1e-4, abs=1e-6)

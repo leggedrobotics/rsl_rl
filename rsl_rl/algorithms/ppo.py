@@ -229,6 +229,7 @@ class PPO:
         if self.rnd:
             self.rnd.update_normalization(obs)  # type: ignore
 
+        # Synchronize with the device once for all losses and statistics
         device_stats = {"Model/mean_policy_std": self.actor.output_std.mean()}
         if self.use_cuda_graph:
             device_stats["Optimizer/learning_rate"] = self.optimizer.param_groups[0]["lr"]
