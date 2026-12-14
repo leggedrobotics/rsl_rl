@@ -153,7 +153,7 @@ class PPO:
         self.transition.actions_log_prob = self.actor.get_output_log_prob(self.transition.actions).detach()  # type: ignore
         self.transition.distribution_params = tuple(p.detach() for p in self.actor.output_distribution_params)
         # Record observations before env.step()
-        self.transition.observations = obs
+        self.storage.add_observations(obs)
         return self.transition.actions  # type: ignore
 
     def process_env_step(
@@ -211,9 +211,8 @@ class PPO:
         # Compute the advantages
         torch.sub(st.returns, st.values, out=st.advantages)
         # Normalize the advantages if per minibatch normalization is not used
-        if not self.normalize_advantage_per_mini_batch and st.advantages.numel() > 1:
-            mean, std = st.advantages.mean(), st.advantages.std()
-            st.advantages.sub_(mean).div_(std + 1e-8)
+        if not self.normalize_advantage_per_mini_batch:
+            st.advantages.copy_(_normalize_advantages(st.advantages, self.is_multi_gpu))
 
     def update(self) -> tuple[dict[str, float], dict[str, float]]:
         """Run optimization epochs over stored batches and return mean losses and statistics."""
@@ -402,9 +401,9 @@ class PPO:
             original_batch_size = batch.observations.batch_size[0]
 
             # Check if we should normalize advantages per mini-batch
-            if self.normalize_advantage_per_mini_batch and batch.advantages.numel() > 1:
+            if self.normalize_advantage_per_mini_batch:
                 with torch.no_grad():
-                    batch.advantages = (batch.advantages - batch.advantages.mean()) / (batch.advantages.std() + 1e-8)  # type: ignore
+                    batch.advantages = _normalize_advantages(batch.advantages, self.is_multi_gpu)
 
             # Perform symmetric augmentation if enabled
             if self.symmetry:
@@ -545,3 +544,23 @@ class PPO:
         if self.use_cuda_graph:
             stats["Optimizer/learning_rate"] = self.optimizer.param_groups[0]["lr"]
         return stats
+
+
+def _normalize_advantages(advantages: torch.Tensor, distributed: bool) -> torch.Tensor:
+    """Normalize advantages locally or across all GPUs."""
+    if not distributed:
+        if advantages.numel() <= 1:
+            return advantages
+        return (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+    # Accumulate global statistics in at least FP32
+    values = advantages.to(torch.promote_types(advantages.dtype, torch.float32))
+    count_and_sum = torch.stack((values.new_tensor(values.numel()), values.sum()))
+    torch.distributed.all_reduce(count_and_sum)
+    count, total = count_and_sum
+    # Clamp denominators so singleton inputs can be handled without synchronizing
+    mean = total / count.clamp_min(1)
+    squared_error = (values - mean).square().sum()
+    torch.distributed.all_reduce(squared_error)
+    std = torch.sqrt(squared_error / (count - 1).clamp_min(1))
+    normalized = torch.where(count > 1, (values - mean) / (std + 1e-8), values)
+    return normalized.to(advantages.dtype)
