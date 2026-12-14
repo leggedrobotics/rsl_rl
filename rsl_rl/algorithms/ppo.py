@@ -507,15 +507,17 @@ class PPO:
 
 
 def _normalize_advantages(advantages: torch.Tensor, distributed: bool) -> torch.Tensor:
+    """Normalize advantages locally or across all GPUs."""
     if not distributed:
         if advantages.numel() <= 1:
             return advantages
         return (advantages - advantages.mean()) / (advantages.std() + 1e-8)
-    # Accumulate global statistics in at least FP32 and keep the singleton check on device
+    # Accumulate global statistics in at least FP32
     values = advantages.to(torch.promote_types(advantages.dtype, torch.float32))
     count_and_sum = torch.stack((values.new_tensor(values.numel()), values.sum()))
     torch.distributed.all_reduce(count_and_sum)
     count, total = count_and_sum
+    # Clamp denominators so singleton inputs can be handled without synchronizing
     mean = total / count.clamp_min(1)
     squared_error = (values - mean).square().sum()
     torch.distributed.all_reduce(squared_error)
