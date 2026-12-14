@@ -296,9 +296,9 @@ class PPO:
             self._raw_critic.load_state_dict(loaded_dict["critic_state_dict"], strict=strict)
         if load_cfg.get("optimizer"):
             self.optimizer.load_state_dict(loaded_dict["optimizer_state_dict"])
-            configure_optimizer_capture(self.optimizer, use_cuda_graph=self.use_cuda_graph, device=self.device)
-            self._update_graph = None
             self.learning_rate = float(self.optimizer.param_groups[0]["lr"])
+            self._update_graph = None
+            configure_optimizer_capture(self.optimizer, use_cuda_graph=self.use_cuda_graph, device=self.device)
         if load_cfg.get("rnd") and self.rnd:
             self.rnd.load_state_dict(loaded_dict["rnd_state_dict"], strict=strict)
             self.rnd.optimizer.load_state_dict(loaded_dict["rnd_optimizer_state_dict"])
