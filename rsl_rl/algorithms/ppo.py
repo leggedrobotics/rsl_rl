@@ -18,6 +18,7 @@ from rsl_rl.storage import RolloutStorage
 from rsl_rl.utils import (
     CudaGraphCallable,
     compile_model,
+    configure_optimizer_capture,
     reduce_gradients_in_buckets,
     resolve_class,
     resolve_obs_groups,
@@ -138,8 +139,9 @@ class PPO:
         self.normalize_advantage_per_mini_batch = normalize_advantage_per_mini_batch
         self.use_mixed_precision = use_mixed_precision
 
+        # Configure CUDA graph capture
         self._update_graph: CudaGraphCallable | None = None
-        self._configure_optimizer_capture()
+        configure_optimizer_capture(self.optimizer, use_cuda_graph=self.use_cuda_graph, device=self.device)
 
     def act(self, obs: TensorDict) -> torch.Tensor:
         """Sample actions and store transition data."""
@@ -217,10 +219,10 @@ class PPO:
         """Run optimization epochs over stored batches and return mean losses and statistics."""
         if self.use_cuda_graph:
             if self._update_graph is None:
-                self._update_graph = CudaGraphCallable(self._update_mini_batches, self.device)
+                self._update_graph = CudaGraphCallable(self._run_updates, self.device)
             totals = self._update_graph()
         else:
-            totals = self._update_mini_batches()
+            totals = self._run_updates()
 
         # Update the normalizers
         obs = self.storage.observations.flatten(0, 1)
@@ -230,10 +232,7 @@ class PPO:
             self.rnd.update_normalization(obs)  # type: ignore
 
         # Synchronize with the device once for all losses and statistics
-        device_stats = {"Model/mean_policy_std": self.actor.output_std.mean()}
-        if self.use_cuda_graph:
-            device_stats["Optimizer/learning_rate"] = self.optimizer.param_groups[0]["lr"]
-        metrics = {**totals, **device_stats}
+        metrics = {**totals, **self._get_device_stats()}
         metrics = dict(zip(metrics, torch.stack([value.float() for value in metrics.values()]).tolist()))
         if self.use_cuda_graph:
             self.learning_rate = metrics["Optimizer/learning_rate"]
@@ -255,7 +254,134 @@ class PPO:
 
         return loss_dict, stats_dict
 
-    def _update_mini_batches(self) -> dict[str, torch.Tensor]:
+    def train_mode(self) -> None:
+        """Set train mode for learnable models."""
+        self.actor.train()
+        self.critic.train()
+        if self.rnd:
+            self.rnd.train()
+
+    def eval_mode(self) -> None:
+        """Set evaluation mode for learnable models."""
+        self.actor.eval()
+        self.critic.eval()
+        if self.rnd:
+            self.rnd.eval()
+
+    def save(self) -> dict:
+        """Return a dict of all models for saving."""
+        saved_dict = {
+            "actor_state_dict": self._raw_actor.state_dict(),
+            "critic_state_dict": self._raw_critic.state_dict(),
+            "optimizer_state_dict": self.optimizer.state_dict(),
+        }
+        if self.rnd:
+            saved_dict["rnd_state_dict"] = self.rnd.state_dict()
+            saved_dict["rnd_optimizer_state_dict"] = self.rnd.optimizer.state_dict()
+            saved_dict["rnd_update_counter"] = self.rnd.update_counter
+        return saved_dict
+
+    def get_default_load_cfg(self) -> dict:
+        """Return the default selection for resuming this algorithm's own checkpoints."""
+        return {"actor": True, "critic": True, "optimizer": True, "iteration": True, "rnd": True}
+
+    def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
+        """Load specified models from a saved dict."""
+        if load_cfg is None:
+            load_cfg = self.get_default_load_cfg()
+
+        # Load the specified models
+        if load_cfg.get("actor"):
+            self._raw_actor.load_state_dict(loaded_dict["actor_state_dict"], strict=strict)
+        if load_cfg.get("critic"):
+            self._raw_critic.load_state_dict(loaded_dict["critic_state_dict"], strict=strict)
+        if load_cfg.get("optimizer"):
+            self.optimizer.load_state_dict(loaded_dict["optimizer_state_dict"])
+            configure_optimizer_capture(self.optimizer, use_cuda_graph=self.use_cuda_graph, device=self.device)
+            self._update_graph = None
+            self.learning_rate = float(self.optimizer.param_groups[0]["lr"])
+        if load_cfg.get("rnd") and self.rnd:
+            self.rnd.load_state_dict(loaded_dict["rnd_state_dict"], strict=strict)
+            self.rnd.optimizer.load_state_dict(loaded_dict["rnd_optimizer_state_dict"])
+            self.rnd.update_counter = loaded_dict.get("rnd_update_counter", 0)
+        return load_cfg.get("iteration", False)
+
+    def get_policy(self) -> MLPModel:
+        """Get the policy model."""
+        return self._raw_actor
+
+    def compile(self, mode: str | None = None) -> None:
+        """Compile actor and critic with ``torch.compile``.
+
+        See :func:`~rsl_rl.utils.compile_model` for the set of accepted modes.
+
+        Args:
+            mode: ``torch.compile`` mode. Defaults to ``None``, in which case compilation is disabled.
+        """
+        self.actor = compile_model(self._raw_actor, mode)  # type: ignore
+        self.critic = compile_model(self._raw_critic, mode)  # type: ignore
+
+    @staticmethod
+    def construct_algorithm(obs: TensorDict, env: VecEnv, cfg: dict, device: str) -> PPO:
+        """Construct the PPO algorithm."""
+        # Resolve class callables and configs
+        alg_class, alg_cfg = resolve_class(cfg["algorithm"])
+        actor_class, actor_cfg = resolve_class(cfg["actor"])
+        critic_class, critic_cfg = resolve_class(cfg["critic"])
+
+        # Resolve observation groups
+        default_sets = ["actor", "critic"]
+        if "rnd_cfg" in alg_cfg and alg_cfg["rnd_cfg"] is not None:
+            default_sets.append("rnd_state")
+        cfg["obs_groups"] = resolve_obs_groups(obs, cfg["obs_groups"], default_sets)
+
+        # Resolve RND config if used
+        alg_cfg = resolve_rnd_config(alg_cfg, obs, cfg["obs_groups"], env)
+
+        # Resolve symmetry config if used
+        alg_cfg = resolve_symmetry_config(alg_cfg, env)
+
+        # Initialize the actor and critic
+        actor: MLPModel = actor_class(obs, cfg["obs_groups"], "actor", env.num_actions, **actor_cfg).to(device)
+        print(f"Actor Model: {actor}")
+        if alg_cfg.pop("share_cnn_encoders", None):  # Share CNN encoders between actor and critic
+            critic_cfg["cnns"] = actor.cnns
+        critic: MLPModel = critic_class(obs, cfg["obs_groups"], "critic", 1, **critic_cfg).to(device)
+        print(f"Critic Model: {critic}")
+
+        # Initialize the storage
+        storage = RolloutStorage("rl", env.num_envs, cfg["num_steps_per_env"], obs, [env.num_actions], device)
+
+        # Initialize the algorithm
+        alg: PPO = alg_class(actor, critic, storage, device=device, **alg_cfg, multi_gpu_cfg=cfg["multi_gpu"])
+
+        # Compile the algorithm's models if requested
+        alg.compile(cfg.get("torch_compile_mode"))
+
+        return alg
+
+    def broadcast_parameters(self) -> None:
+        """Broadcast model parameters to all GPUs."""
+        models = [self._raw_actor, self._raw_critic]
+        if self.rnd:
+            models += [self.rnd.predictor, self.rnd.target]
+        for model in models:
+            for tensor in model.state_dict().values():
+                torch.distributed.broadcast(tensor, src=0)
+
+    def reduce_parameters(self) -> None:
+        """Collect gradients from all GPUs and average them.
+
+        This function is called after the backward pass to synchronize the gradients across all GPUs.
+        """
+        # Create a tensor to store the gradients
+        params = chain(self.actor.parameters(), self.critic.parameters())
+        if self.rnd:
+            params = chain(params, self.rnd.parameters())
+        # Average the gradients across all GPUs in bounded buckets
+        reduce_gradients_in_buckets(params, self.gpu_world_size, self.grad_reduce_bucket_mb)
+
+    def _run_updates(self) -> dict[str, torch.Tensor]:
         """Run the optimization epochs and return the summed losses as device scalars."""
         totals = {key: torch.zeros((), device=self.device) for key in ("value", "surrogate", "entropy")}
         # RND loss
@@ -413,144 +539,9 @@ class PPO:
         for param_group in self.optimizer.param_groups:
             param_group["lr"].copy_(new_learning_rate)
 
-    def train_mode(self) -> None:
-        """Set train mode for learnable models."""
-        self.actor.train()
-        self.critic.train()
-        if self.rnd:
-            self.rnd.train()
-
-    def eval_mode(self) -> None:
-        """Set evaluation mode for learnable models."""
-        self.actor.eval()
-        self.critic.eval()
-        if self.rnd:
-            self.rnd.eval()
-
-    def save(self) -> dict:
-        """Return a dict of all models for saving."""
-        saved_dict = {
-            "actor_state_dict": self._raw_actor.state_dict(),
-            "critic_state_dict": self._raw_critic.state_dict(),
-            "optimizer_state_dict": self.optimizer.state_dict(),
-        }
-        if self.rnd:
-            saved_dict["rnd_state_dict"] = self.rnd.state_dict()
-            saved_dict["rnd_optimizer_state_dict"] = self.rnd.optimizer.state_dict()
-            saved_dict["rnd_update_counter"] = self.rnd.update_counter
-        return saved_dict
-
-    def get_default_load_cfg(self) -> dict:
-        """Return the default selection for resuming this algorithm's own checkpoints."""
-        return {"actor": True, "critic": True, "optimizer": True, "iteration": True, "rnd": True}
-
-    def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
-        """Load specified models from a saved dict."""
-        if load_cfg is None:
-            load_cfg = self.get_default_load_cfg()
-
-        # Load the specified models
-        if load_cfg.get("actor"):
-            self._raw_actor.load_state_dict(loaded_dict["actor_state_dict"], strict=strict)
-        if load_cfg.get("critic"):
-            self._raw_critic.load_state_dict(loaded_dict["critic_state_dict"], strict=strict)
-        if load_cfg.get("optimizer"):
-            self.optimizer.load_state_dict(loaded_dict["optimizer_state_dict"])
-            self._configure_optimizer_capture()
-            self.learning_rate = float(self.optimizer.param_groups[0]["lr"])
-        if load_cfg.get("rnd") and self.rnd:
-            self.rnd.load_state_dict(loaded_dict["rnd_state_dict"], strict=strict)
-            self.rnd.optimizer.load_state_dict(loaded_dict["rnd_optimizer_state_dict"])
-            self.rnd.update_counter = loaded_dict.get("rnd_update_counter", 0)
-        return load_cfg.get("iteration", False)
-
-    def get_policy(self) -> MLPModel:
-        """Get the policy model."""
-        return self._raw_actor
-
-    def compile(self, mode: str | None = None) -> None:
-        """Compile actor and critic with ``torch.compile``.
-
-        See :func:`~rsl_rl.utils.compile_model` for the set of accepted modes.
-
-        Args:
-            mode: ``torch.compile`` mode. Defaults to ``None``, in which case compilation is disabled.
-        """
-        self.actor = compile_model(self._raw_actor, mode)  # type: ignore
-        self.critic = compile_model(self._raw_critic, mode)  # type: ignore
-
-    @staticmethod
-    def construct_algorithm(obs: TensorDict, env: VecEnv, cfg: dict, device: str) -> PPO:
-        """Construct the PPO algorithm."""
-        # Resolve class callables and configs
-        alg_class, alg_cfg = resolve_class(cfg["algorithm"])
-        actor_class, actor_cfg = resolve_class(cfg["actor"])
-        critic_class, critic_cfg = resolve_class(cfg["critic"])
-
-        # Resolve observation groups
-        default_sets = ["actor", "critic"]
-        if "rnd_cfg" in alg_cfg and alg_cfg["rnd_cfg"] is not None:
-            default_sets.append("rnd_state")
-        cfg["obs_groups"] = resolve_obs_groups(obs, cfg["obs_groups"], default_sets)
-
-        # Resolve RND config if used
-        alg_cfg = resolve_rnd_config(alg_cfg, obs, cfg["obs_groups"], env)
-
-        # Resolve symmetry config if used
-        alg_cfg = resolve_symmetry_config(alg_cfg, env)
-
-        # Initialize the actor and critic
-        actor: MLPModel = actor_class(obs, cfg["obs_groups"], "actor", env.num_actions, **actor_cfg).to(device)
-        print(f"Actor Model: {actor}")
-        if alg_cfg.pop("share_cnn_encoders", None):  # Share CNN encoders between actor and critic
-            critic_cfg["cnns"] = actor.cnns
-        critic: MLPModel = critic_class(obs, cfg["obs_groups"], "critic", 1, **critic_cfg).to(device)
-        print(f"Critic Model: {critic}")
-
-        # Initialize the storage
-        storage = RolloutStorage("rl", env.num_envs, cfg["num_steps_per_env"], obs, [env.num_actions], device)
-
-        # Initialize the algorithm
-        alg: PPO = alg_class(actor, critic, storage, device=device, **alg_cfg, multi_gpu_cfg=cfg["multi_gpu"])
-
-        # Compile the algorithm's models if requested
-        alg.compile(cfg.get("torch_compile_mode"))
-
-        return alg
-
-    def broadcast_parameters(self) -> None:
-        """Broadcast model parameters to all GPUs."""
-        models = [self._raw_actor, self._raw_critic]
-        if self.rnd:
-            models += [self.rnd.predictor, self.rnd.target]
-        for model in models:
-            for tensor in model.state_dict().values():
-                torch.distributed.broadcast(tensor, src=0)
-
-    def reduce_parameters(self) -> None:
-        """Collect gradients from all GPUs and average them.
-
-        This function is called after the backward pass to synchronize the gradients across all GPUs.
-        """
-        # Create a tensor to store the gradients
-        params = chain(self.actor.parameters(), self.critic.parameters())
-        if self.rnd:
-            params = chain(params, self.rnd.parameters())
-        # Average the gradients across all GPUs in bounded buckets
-        reduce_gradients_in_buckets(params, self.gpu_world_size, self.grad_reduce_bucket_mb)
-
-    def _configure_optimizer_capture(self) -> None:
-        """Configure the optimizer's learning rate and step counters for CUDA graph capture."""
-        for param_group in self.optimizer.param_groups:
-            if self.use_cuda_graph and "capturable" not in param_group:
-                raise ValueError("CUDA graphs require a capturable optimizer such as Adam or AdamW.")
-            if "capturable" in param_group:
-                param_group["capturable"] = self.use_cuda_graph
-            if self.use_cuda_graph:
-                param_group["lr"] = torch.as_tensor(param_group["lr"], device=self.device)
-            else:
-                param_group["lr"] = float(param_group["lr"])
-        for state in self.optimizer.state.values():
-            if "step" in state:
-                state["step"] = state["step"].to(self.device if self.use_cuda_graph else "cpu")
-        self._update_graph = None
+    def _get_device_stats(self) -> dict[str, torch.Tensor]:
+        """Return diagnostic scalars to transfer with the loss totals."""
+        stats = {"Model/mean_policy_std": self.actor.output_std.detach().mean()}
+        if self.use_cuda_graph:
+            stats["Optimizer/learning_rate"] = self.optimizer.param_groups[0]["lr"]
+        return stats
