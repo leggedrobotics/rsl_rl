@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from rsl_rl.algorithms.ppo import PPO
+from rsl_rl.algorithms.ppo import PPO, _normalize_advantages
 from rsl_rl.storage import RolloutStorage
 from rsl_rl.utils import reduce_gradients_in_buckets
 from tests.algorithms.test_distillation import _fill_distillation_storage, _make_distillation_setup
@@ -158,6 +158,22 @@ def _reduce_compare_worker(rank: int, world_size: int, store_file: str) -> None:
             torch.distributed.destroy_process_group()
 
 
+def _advantage_worker(rank: int, world_size: int, store_file: str) -> None:
+    init_gloo(rank, world_size, store_file)
+    try:
+        all_advantages = torch.tensor([0.0, 1.0, 4.0, 5.0])
+        local = all_advantages.chunk(world_size)[rank]
+        expected = (local - all_advantages.mean()) / (all_advantages.std() + 1e-8)
+        torch.testing.assert_close(_normalize_advantages(local, True), expected)
+        # Large FP16 advantages overflow if their statistics accumulate in FP16
+        half = torch.full((128,), 1000.0, dtype=torch.float16) + torch.arange(128, dtype=torch.float16)
+        normalized = _normalize_advantages(half, True)
+        assert normalized.dtype == torch.float16
+        assert torch.isfinite(normalized).all()
+    finally:
+        torch.distributed.destroy_process_group()
+
+
 def _ppo_worker(rank: int, world_size: int, store_file: str) -> None:
     init_gloo(rank, world_size, store_file)
     try:
@@ -231,6 +247,10 @@ class TestDistributedAlgorithms:
     def test_chunked_reduce_matches_full_concat(self) -> None:
         """Bucketed reduction must match the previous full-buffer average, including oversized and ``None`` grads."""
         spawn_gloo(_reduce_compare_worker)
+
+    def test_advantage_normalization_uses_all_ranks(self) -> None:
+        """Advantages must be normalized with statistics over all ranks, accumulated in at least FP32."""
+        spawn_gloo(_advantage_worker)
 
     def test_ppo_parameters_stay_in_sync(self) -> None:
         """PPO ranks that see different rollouts must still share parameters after update."""
