@@ -432,32 +432,7 @@ class PPO:
                 if self.desired_kl is not None and self.schedule == "adaptive":
                     with torch.inference_mode():
                         kl = self.actor.get_kl_divergence(batch.old_distribution_params, distribution_params)  # type: ignore
-                        kl_mean = torch.mean(kl)
-
-                        # Reduce the KL divergence across all GPUs
-                        if self.is_multi_gpu:
-                            torch.distributed.all_reduce(kl_mean, op=torch.distributed.ReduceOp.SUM)
-                            kl_mean /= self.gpu_world_size
-
-                        # Update the learning rate only on the main process
-                        if self.use_cuda_graph:
-                            self._adapt_learning_rate_on_device(kl_mean)
-                        elif self.gpu_global_rank == 0:
-                            if kl_mean > self.desired_kl * 2.0:
-                                self.learning_rate = max(1e-5, self.learning_rate / 1.5)
-                            elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
-                                self.learning_rate = min(1e-2, self.learning_rate * 1.5)
-
-                        # Update the learning rate for all GPUs
-                        if self.is_multi_gpu:
-                            lr_tensor = torch.tensor(self.learning_rate, device=self.device)
-                            torch.distributed.broadcast(lr_tensor, src=0)
-                            self.learning_rate = lr_tensor.item()
-
-                        # Update the learning rate for all parameter groups
-                        if not self.use_cuda_graph:
-                            for param_group in self.optimizer.param_groups:
-                                param_group["lr"] = self.learning_rate
+                        self._adapt_learning_rate(kl.mean())
 
                 # Surrogate loss
                 ratio = torch.exp(actions_log_prob - batch.old_actions_log_prob.squeeze(-1))  # type: ignore
@@ -527,17 +502,42 @@ class PPO:
 
         return totals
 
-    def _adapt_learning_rate_on_device(self, kl_mean: torch.Tensor) -> None:
-        """Apply the adaptive learning rate rule to the optimizer's device learning rate without synchronizing."""
-        learning_rate = self.optimizer.param_groups[0]["lr"]
-        increase = (kl_mean < self.desired_kl / 2.0) & (kl_mean > 0.0)
-        new_learning_rate = torch.where(
-            kl_mean > self.desired_kl * 2.0,
-            torch.clamp(learning_rate / 1.5, min=1e-5),
-            torch.where(increase, torch.clamp(learning_rate * 1.5, max=1e-2), learning_rate),
-        )
+    def _adapt_learning_rate(self, kl_mean: torch.Tensor) -> None:
+        """Apply the adaptive learning rate schedule using the mean KL divergence."""
+        if self.use_cuda_graph:
+            # Adapt the learning rate without synchronizing the device
+            learning_rate = self.optimizer.param_groups[0]["lr"]
+            increase = (kl_mean < self.desired_kl / 2.0) & (kl_mean > 0.0)
+            new_learning_rate = torch.where(
+                kl_mean > self.desired_kl * 2.0,
+                torch.clamp(learning_rate / 1.5, min=1e-5),
+                torch.where(increase, torch.clamp(learning_rate * 1.5, max=1e-2), learning_rate),
+            )
+            for param_group in self.optimizer.param_groups:
+                param_group["lr"].copy_(new_learning_rate)
+            return
+
+        # Reduce the KL divergence across all GPUs
+        if self.is_multi_gpu:
+            torch.distributed.all_reduce(kl_mean, op=torch.distributed.ReduceOp.SUM)
+            kl_mean /= self.gpu_world_size
+
+        # Update the learning rate only on the main process
+        if self.gpu_global_rank == 0:
+            if kl_mean > self.desired_kl * 2.0:
+                self.learning_rate = max(1e-5, self.learning_rate / 1.5)
+            elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
+                self.learning_rate = min(1e-2, self.learning_rate * 1.5)
+
+        # Update the learning rate for all GPUs
+        if self.is_multi_gpu:
+            lr_tensor = torch.tensor(self.learning_rate, device=self.device)
+            torch.distributed.broadcast(lr_tensor, src=0)
+            self.learning_rate = lr_tensor.item()
+
+        # Update the learning rate for all parameter groups
         for param_group in self.optimizer.param_groups:
-            param_group["lr"].copy_(new_learning_rate)
+            param_group["lr"] = self.learning_rate
 
     def _get_device_stats(self) -> dict[str, torch.Tensor]:
         """Return diagnostic scalars to transfer with the loss totals."""
