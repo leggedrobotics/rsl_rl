@@ -255,7 +255,7 @@ class SAC:
             actions = self._act(obs, uniform=uniform)["actions"]
 
         # Record observations and actions before env.step()
-        self.transition.observations = obs
+        self.transition.observations = obs.clone()
         self.transition.actions = actions
         return actions
 
