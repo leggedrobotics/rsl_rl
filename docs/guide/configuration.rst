@@ -232,6 +232,11 @@ PPO
      - ``False``
      - Whether to run the forward pass and loss computation in bfloat16 autocast. Backward, gradient clipping, and
        the optimizer step always stay in fp32.
+   * - ``use_cuda_graph``
+     - bool
+     - ``False``
+     - Whether to capture all optimization epochs of an update in a CUDA graph. Not yet supported with recurrent
+       models, RND, or multi-GPU training.
    * - ``share_cnn_encoders``
      - bool
      - ``False``
@@ -933,6 +938,11 @@ Symmetry Augmentation
      - float
      - required
      - Coefficient for the symmetry loss.
+
+.. note::
+   With ``use_cuda_graph`` enabled, ``data_augmentation_func`` runs inside CUDA graph capture. Keep its control flow and
+   tensor shapes fixed across replays, and avoid operations that synchronize with the host, such as ``.item()`` on a
+   CUDA tensor. Store values that change between replays in CUDA tensors and update them in place.
 
 .. _example-configuration:
 

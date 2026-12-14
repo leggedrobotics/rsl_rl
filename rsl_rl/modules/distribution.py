@@ -193,7 +193,8 @@ class GaussianDistribution(Distribution):
 
     def sample(self) -> torch.Tensor:
         """Sample from the Gaussian distribution."""
-        return self._distribution.sample()  # type: ignore
+        with torch.no_grad():
+            return self._distribution.rsample()  # type: ignore
 
     def deterministic_output(self, mlp_output: torch.Tensor) -> torch.Tensor:
         """Extract the mean from the MLP output."""

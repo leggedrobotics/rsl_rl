@@ -348,6 +348,23 @@ def compile_model(model: torch.nn.Module, mode: str | None = None) -> torch.nn.M
     return torch.compile(model, mode=mode)  # type: ignore
 
 
+def configure_optimizer_capture(optimizer: torch.optim.Optimizer, *, use_cuda_graph: bool, device: str) -> None:
+    """Set the optimizer's capture mode, learning rate representation, and step-counter device."""
+    for param_group in optimizer.param_groups:
+        if use_cuda_graph and "capturable" not in param_group:
+            raise ValueError("CUDA graphs require a capturable optimizer such as Adam or AdamW.")
+        if "capturable" in param_group:
+            param_group["capturable"] = use_cuda_graph
+        if use_cuda_graph:
+            param_group["lr"] = torch.as_tensor(param_group["lr"], device=device)
+        else:
+            param_group["lr"] = float(param_group["lr"])
+
+    for state in optimizer.state.values():
+        if "step" in state:
+            state["step"] = state["step"].to(device if use_cuda_graph else "cpu")
+
+
 class CudaGraphCallable:
     """Run a function in a CUDA graph after a few eager warm-up calls.
 

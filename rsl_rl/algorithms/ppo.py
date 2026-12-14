@@ -16,7 +16,9 @@ from rsl_rl.extensions import RandomNetworkDistillation, Symmetry, resolve_rnd_c
 from rsl_rl.models import MLPModel
 from rsl_rl.storage import RolloutStorage
 from rsl_rl.utils import (
+    CudaGraphCallable,
     compile_model,
+    configure_optimizer_capture,
     reduce_gradients_in_buckets,
     resolve_class,
     resolve_obs_groups,
@@ -57,6 +59,7 @@ class PPO:
         desired_kl: float = 0.01,
         normalize_advantage_per_mini_batch: bool = False,
         use_mixed_precision: bool = False,
+        use_cuda_graph: bool = False,
         device: str = "cpu",
         # RND parameters
         rnd_cfg: dict | None = None,
@@ -72,9 +75,18 @@ class PPO:
             raise ValueError("PPO requires an actor with an output distribution.")
         if schedule not in ("fixed", "adaptive"):
             raise ValueError(f"Unsupported learning rate schedule: {schedule}. Expected 'fixed' or 'adaptive'.")
+        if use_cuda_graph and torch.device(device).type != "cuda":
+            raise ValueError("CUDA graph capture requires a CUDA device.")
+        if use_cuda_graph and (actor.is_recurrent or critic.is_recurrent):
+            raise ValueError("CUDA graph capture does not yet support recurrent models.")
+        if use_cuda_graph and rnd_cfg:
+            raise ValueError("CUDA graph capture does not yet support RND.")
+        if use_cuda_graph and multi_gpu_cfg is not None:
+            raise ValueError("CUDA graph capture does not yet support multi-GPU training.")
 
         # Device-related parameters
         self.device = device
+        self.use_cuda_graph = use_cuda_graph
         self.is_multi_gpu = multi_gpu_cfg is not None
 
         # Multi-GPU parameters
@@ -126,6 +138,10 @@ class PPO:
         self.learning_rate = learning_rate
         self.normalize_advantage_per_mini_batch = normalize_advantage_per_mini_batch
         self.use_mixed_precision = use_mixed_precision
+
+        # Configure CUDA graph capture
+        self._update_graph: CudaGraphCallable | None = None
+        configure_optimizer_capture(self.optimizer, use_cuda_graph=self.use_cuda_graph, device=self.device)
 
     def act(self, obs: TensorDict) -> torch.Tensor:
         """Sample actions and store transition data."""
@@ -193,151 +209,19 @@ class PPO:
             # Return: R_t = A(s_t, a_t) + V(s_t)
             st.returns[step] = advantage + st.values[step]
         # Compute the advantages
-        st.advantages = st.returns - st.values
+        torch.sub(st.returns, st.values, out=st.advantages)
         # Normalize the advantages if per minibatch normalization is not used
         if not self.normalize_advantage_per_mini_batch:
-            st.advantages = _normalize_advantages(st.advantages, self.is_multi_gpu)
+            st.advantages.copy_(_normalize_advantages(st.advantages, self.is_multi_gpu))
 
     def update(self) -> tuple[dict[str, float], dict[str, float]]:
         """Run optimization epochs over stored batches and return mean losses and statistics."""
-        mean_value_loss = 0
-        mean_surrogate_loss = 0
-        mean_entropy_loss = 0
-        # RND loss
-        mean_rnd_loss = 0 if self.rnd else None
-        # Symmetry loss
-        mean_symmetry_loss = 0 if self.symmetry else None
-
-        # Get mini-batch generator
-        if self.actor.is_recurrent or self.critic.is_recurrent:
-            generator = self.storage.recurrent_mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
+        if self.use_cuda_graph:
+            if self._update_graph is None:
+                self._update_graph = CudaGraphCallable(self._run_updates, self.device)
+            totals = self._update_graph()
         else:
-            generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
-
-        # Iterate over mini-batches
-        for batch in generator:
-            original_batch_size = batch.observations.batch_size[0]
-
-            # Check if we should normalize advantages per mini-batch
-            if self.normalize_advantage_per_mini_batch:
-                with torch.no_grad():
-                    batch.advantages = _normalize_advantages(batch.advantages, self.is_multi_gpu)
-
-            # Perform symmetric augmentation if enabled
-            if self.symmetry:
-                self.symmetry.augment_batch(batch, original_batch_size)
-
-            # Optionally use mixed precision for the forward pass and loss computation
-            with torch.amp.autocast(  # type: ignore
-                device_type=torch.device(self.device).type, enabled=self.use_mixed_precision, dtype=torch.bfloat16
-            ):
-                # Recompute actions log prob and entropy for current batch of transitions
-                # Note: We need to do this because we updated the policy with new parameters
-                self.actor(
-                    batch.observations,
-                    masks=batch.masks,
-                    hidden_state=batch.hidden_states[0],
-                    stochastic_output=True,
-                )
-                actions_log_prob = self.actor.get_output_log_prob(batch.actions)  # type: ignore
-                values = self.critic(batch.observations, masks=batch.masks, hidden_state=batch.hidden_states[1])
-                # Note: We only keep the following tensors for the original samples in case of symmetry augmentation
-                distribution_params = tuple(p[:original_batch_size] for p in self.actor.output_distribution_params)
-                entropy = self.actor.output_entropy[:original_batch_size]
-
-                # Compute KL divergence and adapt the learning rate
-                if self.desired_kl is not None and self.schedule == "adaptive":
-                    with torch.inference_mode():
-                        kl = self.actor.get_kl_divergence(batch.old_distribution_params, distribution_params)  # type: ignore
-                        kl_mean = torch.mean(kl)
-
-                        # Reduce the KL divergence across all GPUs
-                        if self.is_multi_gpu:
-                            torch.distributed.all_reduce(kl_mean, op=torch.distributed.ReduceOp.SUM)
-                            kl_mean /= self.gpu_world_size
-
-                        # Update the learning rate only on the main process
-                        if self.gpu_global_rank == 0:
-                            if kl_mean > self.desired_kl * 2.0:
-                                self.learning_rate = max(1e-5, self.learning_rate / 1.5)
-                            elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
-                                self.learning_rate = min(1e-2, self.learning_rate * 1.5)
-
-                        # Update the learning rate for all GPUs
-                        if self.is_multi_gpu:
-                            lr_tensor = torch.tensor(self.learning_rate, device=self.device)
-                            torch.distributed.broadcast(lr_tensor, src=0)
-                            self.learning_rate = lr_tensor.item()
-
-                        # Update the learning rate for all parameter groups
-                        for param_group in self.optimizer.param_groups:
-                            param_group["lr"] = self.learning_rate
-
-                # Surrogate loss
-                ratio = torch.exp(actions_log_prob - batch.old_actions_log_prob.squeeze(-1))  # type: ignore
-                surrogate = -batch.advantages.squeeze(-1) * ratio  # type: ignore
-                surrogate_clipped = -batch.advantages.squeeze(-1) * torch.clamp(  # type: ignore
-                    ratio, 1.0 - self.clip_param, 1.0 + self.clip_param
-                )
-                surrogate_loss = torch.max(surrogate, surrogate_clipped).mean()
-
-                # Value function loss
-                if self.use_clipped_value_loss:
-                    value_clipped = batch.values + (values - batch.values).clamp(-self.clip_param, self.clip_param)
-                    value_losses = (values - batch.returns).pow(2)
-                    value_losses_clipped = (value_clipped - batch.returns).pow(2)
-                    value_loss = torch.max(value_losses, value_losses_clipped).mean()
-                else:
-                    value_loss = (batch.returns - values).pow(2).mean()
-
-                # Entropy loss
-                entropy_loss = -entropy.mean()
-
-                loss = surrogate_loss + self.value_loss_coef * value_loss + self.entropy_coef * entropy_loss
-
-                # RND loss
-                rnd_loss = (
-                    self.rnd.compute_loss(batch.observations[:original_batch_size], batch.masks)  # type: ignore
-                    if self.rnd
-                    else None
-                )
-
-                # Symmetry loss
-                if self.symmetry:
-                    symmetry_loss = self.symmetry.compute_loss(self.actor, batch, original_batch_size)
-                    if self.symmetry.use_mirror_loss:
-                        loss = loss + self.symmetry.mirror_loss_coeff * symmetry_loss
-
-            # Compute the gradients for PPO
-            self.optimizer.zero_grad()
-            loss.backward()
-            # Compute the gradients for RND
-            if self.rnd:
-                self.rnd.optimizer.zero_grad()
-                rnd_loss.backward()
-
-            # Collect gradients from all GPUs
-            if self.is_multi_gpu:
-                self.reduce_parameters()
-
-            # Apply the gradients for PPO
-            nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
-            nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
-            self.optimizer.step()
-            # Apply the gradients for RND
-            if self.rnd:
-                self.rnd.optimizer.step()
-
-            # Store the losses
-            mean_value_loss += value_loss.item()
-            mean_surrogate_loss += surrogate_loss.item()
-            mean_entropy_loss += entropy_loss.item()
-            # RND loss
-            if mean_rnd_loss is not None:
-                mean_rnd_loss += rnd_loss.item()
-            # Symmetry loss
-            if mean_symmetry_loss is not None:
-                mean_symmetry_loss += symmetry_loss.item()
+            totals = self._run_updates()
 
         # Update the normalizers
         obs = self.storage.observations.flatten(0, 1)
@@ -346,31 +230,20 @@ class PPO:
         if self.rnd:
             self.rnd.update_normalization(obs)  # type: ignore
 
+        # Synchronize with the device once for all losses and statistics
+        metrics = {**totals, **self._get_device_stats()}
+        metrics = dict(zip(metrics, torch.stack([value.float() for value in metrics.values()]).tolist()))
+        if self.use_cuda_graph:
+            self.learning_rate = metrics["Optimizer/learning_rate"]
+
         # Divide the losses by the number of updates
         num_updates = self.num_learning_epochs * self.num_mini_batches
-        mean_value_loss /= num_updates
-        mean_surrogate_loss /= num_updates
-        mean_entropy_loss /= num_updates
-        if mean_rnd_loss is not None:
-            mean_rnd_loss /= num_updates
-        if mean_symmetry_loss is not None:
-            mean_symmetry_loss /= num_updates
-
-        # Construct the loss dictionary
-        loss_dict = {
-            "value": mean_value_loss,
-            "surrogate": mean_surrogate_loss,
-            "entropy": mean_entropy_loss,
-        }
-        if self.rnd:
-            loss_dict["rnd"] = mean_rnd_loss
-        if self.symmetry:
-            loss_dict["symmetry"] = mean_symmetry_loss
+        loss_dict = {key: metrics[key] / num_updates for key in totals}
 
         # Construct the stats dictionary
         stats_dict = {
             "Optimizer/learning_rate": self.learning_rate,
-            "Model/mean_policy_std": self.actor.output_std.mean().item(),
+            "Model/mean_policy_std": metrics["Model/mean_policy_std"],
         }
         if self.rnd:
             stats_dict["Rnd/rnd_weight"] = self.rnd.weight
@@ -423,7 +296,9 @@ class PPO:
             self._raw_critic.load_state_dict(loaded_dict["critic_state_dict"], strict=strict)
         if load_cfg.get("optimizer"):
             self.optimizer.load_state_dict(loaded_dict["optimizer_state_dict"])
-            self.learning_rate = self.optimizer.param_groups[0]["lr"]
+            self.learning_rate = float(self.optimizer.param_groups[0]["lr"])
+            self._update_graph = None
+            configure_optimizer_capture(self.optimizer, use_cuda_graph=self.use_cuda_graph, device=self.device)
         if load_cfg.get("rnd") and self.rnd:
             self.rnd.load_state_dict(loaded_dict["rnd_state_dict"], strict=strict)
             self.rnd.optimizer.load_state_dict(loaded_dict["rnd_optimizer_state_dict"])
@@ -504,6 +379,171 @@ class PPO:
             params = chain(params, self.rnd.parameters())
         # Average the gradients across all GPUs in bounded buckets
         reduce_gradients_in_buckets(params, self.gpu_world_size, self.grad_reduce_bucket_mb)
+
+    def _run_updates(self) -> dict[str, torch.Tensor]:
+        """Run the optimization epochs and return the summed losses as device scalars."""
+        totals = {key: torch.zeros((), device=self.device) for key in ("value", "surrogate", "entropy")}
+        # RND loss
+        if self.rnd:
+            totals["rnd"] = torch.zeros((), device=self.device)
+        # Symmetry loss
+        if self.symmetry:
+            totals["symmetry"] = torch.zeros((), device=self.device)
+
+        # Get mini-batch generator
+        if self.actor.is_recurrent or self.critic.is_recurrent:
+            generator = self.storage.recurrent_mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
+        else:
+            generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
+
+        # Iterate over mini-batches
+        for batch in generator:
+            original_batch_size = batch.observations.batch_size[0]
+
+            # Check if we should normalize advantages per mini-batch
+            if self.normalize_advantage_per_mini_batch:
+                with torch.no_grad():
+                    batch.advantages = _normalize_advantages(batch.advantages, self.is_multi_gpu)
+
+            # Perform symmetric augmentation if enabled
+            if self.symmetry:
+                self.symmetry.augment_batch(batch, original_batch_size)
+
+            # Optionally use mixed precision for the forward pass and loss computation
+            with torch.amp.autocast(  # type: ignore
+                device_type=torch.device(self.device).type, enabled=self.use_mixed_precision, dtype=torch.bfloat16
+            ):
+                # Recompute actions log prob and entropy for current batch of transitions
+                # Note: We need to do this because we updated the policy with new parameters
+                self.actor(
+                    batch.observations,
+                    masks=batch.masks,
+                    hidden_state=batch.hidden_states[0],
+                    stochastic_output=True,
+                )
+                actions_log_prob = self.actor.get_output_log_prob(batch.actions)  # type: ignore
+                values = self.critic(batch.observations, masks=batch.masks, hidden_state=batch.hidden_states[1])
+                # Note: We only keep the following tensors for the original samples in case of symmetry augmentation
+                distribution_params = tuple(p[:original_batch_size] for p in self.actor.output_distribution_params)
+                entropy = self.actor.output_entropy[:original_batch_size]
+
+                # Compute KL divergence and adapt the learning rate
+                if self.desired_kl is not None and self.schedule == "adaptive":
+                    with torch.inference_mode():
+                        kl = self.actor.get_kl_divergence(batch.old_distribution_params, distribution_params)  # type: ignore
+                        self._adapt_learning_rate(kl.mean())
+
+                # Surrogate loss
+                ratio = torch.exp(actions_log_prob - batch.old_actions_log_prob.squeeze(-1))  # type: ignore
+                surrogate = -batch.advantages.squeeze(-1) * ratio  # type: ignore
+                surrogate_clipped = -batch.advantages.squeeze(-1) * torch.clamp(  # type: ignore
+                    ratio, 1.0 - self.clip_param, 1.0 + self.clip_param
+                )
+                surrogate_loss = torch.max(surrogate, surrogate_clipped).mean()
+
+                # Value function loss
+                if self.use_clipped_value_loss:
+                    value_clipped = batch.values + (values - batch.values).clamp(-self.clip_param, self.clip_param)
+                    value_losses = (values - batch.returns).pow(2)
+                    value_losses_clipped = (value_clipped - batch.returns).pow(2)
+                    value_loss = torch.max(value_losses, value_losses_clipped).mean()
+                else:
+                    value_loss = (batch.returns - values).pow(2).mean()
+
+                # Entropy loss
+                entropy_loss = -entropy.mean()
+
+                loss = surrogate_loss + self.value_loss_coef * value_loss + self.entropy_coef * entropy_loss
+
+                # RND loss
+                rnd_loss = (
+                    self.rnd.compute_loss(batch.observations[:original_batch_size], batch.masks)  # type: ignore
+                    if self.rnd
+                    else None
+                )
+
+                # Symmetry loss
+                if self.symmetry:
+                    symmetry_loss = self.symmetry.compute_loss(self.actor, batch, original_batch_size)
+                    if self.symmetry.use_mirror_loss:
+                        loss = loss + self.symmetry.mirror_loss_coeff * symmetry_loss
+
+            # Compute the gradients for PPO
+            self.optimizer.zero_grad(set_to_none=not self.use_cuda_graph)
+            loss.backward()
+            # Compute the gradients for RND
+            if self.rnd:
+                self.rnd.optimizer.zero_grad()
+                rnd_loss.backward()
+
+            # Collect gradients from all GPUs
+            if self.is_multi_gpu:
+                self.reduce_parameters()
+
+            # Apply the gradients for PPO
+            nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
+            nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
+            self.optimizer.step()
+            # Apply the gradients for RND
+            if self.rnd:
+                self.rnd.optimizer.step()
+
+            # Store the losses
+            totals["value"] += value_loss.detach()
+            totals["surrogate"] += surrogate_loss.detach()
+            totals["entropy"] += entropy_loss.detach()
+            # RND loss
+            if self.rnd:
+                totals["rnd"] += rnd_loss.detach()  # type: ignore
+            # Symmetry loss
+            if self.symmetry:
+                totals["symmetry"] += symmetry_loss.detach()
+
+        return totals
+
+    def _adapt_learning_rate(self, kl_mean: torch.Tensor) -> None:
+        """Apply the adaptive learning rate schedule using the mean KL divergence."""
+        if self.use_cuda_graph:
+            # Adapt the learning rate without synchronizing the device
+            learning_rate = self.optimizer.param_groups[0]["lr"]
+            increase = (kl_mean < self.desired_kl / 2.0) & (kl_mean > 0.0)
+            new_learning_rate = torch.where(
+                kl_mean > self.desired_kl * 2.0,
+                torch.clamp(learning_rate / 1.5, min=1e-5),
+                torch.where(increase, torch.clamp(learning_rate * 1.5, max=1e-2), learning_rate),
+            )
+            for param_group in self.optimizer.param_groups:
+                param_group["lr"].copy_(new_learning_rate)
+            return
+
+        # Reduce the KL divergence across all GPUs
+        if self.is_multi_gpu:
+            torch.distributed.all_reduce(kl_mean, op=torch.distributed.ReduceOp.SUM)
+            kl_mean /= self.gpu_world_size
+
+        # Update the learning rate only on the main process
+        if self.gpu_global_rank == 0:
+            if kl_mean > self.desired_kl * 2.0:
+                self.learning_rate = max(1e-5, self.learning_rate / 1.5)
+            elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
+                self.learning_rate = min(1e-2, self.learning_rate * 1.5)
+
+        # Update the learning rate for all GPUs
+        if self.is_multi_gpu:
+            lr_tensor = torch.tensor(self.learning_rate, device=self.device)
+            torch.distributed.broadcast(lr_tensor, src=0)
+            self.learning_rate = lr_tensor.item()
+
+        # Update the learning rate for all parameter groups
+        for param_group in self.optimizer.param_groups:
+            param_group["lr"] = self.learning_rate
+
+    def _get_device_stats(self) -> dict[str, torch.Tensor]:
+        """Return diagnostic scalars to transfer with the loss totals."""
+        stats = {"Model/mean_policy_std": self.actor.output_std.detach().mean()}
+        if self.use_cuda_graph:
+            stats["Optimizer/learning_rate"] = self.optimizer.param_groups[0]["lr"]
+        return stats
 
 
 def _normalize_advantages(advantages: torch.Tensor, distributed: bool) -> torch.Tensor:
