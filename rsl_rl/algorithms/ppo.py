@@ -509,8 +509,12 @@ class PPO:
             increase = (kl_mean < self.desired_kl / 2.0) & (kl_mean > 0.0)
             new_learning_rate = torch.where(
                 kl_mean > self.desired_kl * 2.0,
-                torch.clamp(learning_rate / 1.5, min=1e-5),
-                torch.where(increase, torch.clamp(learning_rate * 1.5, max=1e-2), learning_rate),
+                torch.minimum(learning_rate, torch.clamp(learning_rate / 1.5, min=1e-5)),
+                torch.where(
+                    increase,
+                    torch.maximum(learning_rate, torch.clamp(learning_rate * 1.5, max=1e-2)),
+                    learning_rate,
+                ),
             )
             for param_group in self.optimizer.param_groups:
                 param_group["lr"].copy_(new_learning_rate)
@@ -524,9 +528,9 @@ class PPO:
         # Update the learning rate only on the main process
         if self.gpu_global_rank == 0:
             if kl_mean > self.desired_kl * 2.0:
-                self.learning_rate = max(1e-5, self.learning_rate / 1.5)
+                self.learning_rate = min(self.learning_rate, max(1e-5, self.learning_rate / 1.5))
             elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
-                self.learning_rate = min(1e-2, self.learning_rate * 1.5)
+                self.learning_rate = max(self.learning_rate, min(1e-2, self.learning_rate * 1.5))
 
         # Update the learning rate for all GPUs
         if self.is_multi_gpu:
