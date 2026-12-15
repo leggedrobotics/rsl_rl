@@ -124,7 +124,7 @@ class Distillation:
         self.transition.actions = self.student(obs, stochastic_output=True).detach()
         self.transition.privileged_actions = self.teacher(obs).detach()
         # Record the observations
-        self.transition.observations = obs
+        self.storage.add_observations(obs)
         return self.transition.actions  # type: ignore
 
     def process_env_step(
