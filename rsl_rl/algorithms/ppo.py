@@ -143,6 +143,7 @@ class PPO:
         self._update_graph: CudaGraphCallable | None = None
         configure_optimizer_capture(self.optimizer, use_cuda_graph=self.use_cuda_graph, device=self.device)
 
+    @torch.no_grad()
     def act(self, obs: TensorDict) -> torch.Tensor:
         """Sample actions and store transition data."""
         # Record the hidden states for recurrent policies
