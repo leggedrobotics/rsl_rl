@@ -89,13 +89,13 @@ def _make_critic(obs: TensorDict, obs_groups: dict, **kwargs: object) -> MLPMode
     return MLPModel(obs, obs_groups, "critic", 1, **defaults)
 
 
-def _build_ppo(**overrides: object) -> tuple[PPO, TensorDict]:
+def _build_ppo(*, device: str = "cpu", **overrides: object) -> tuple[PPO, TensorDict]:
     """Build a PPO instance with small networks for testing."""
-    obs = make_obs(NUM_ENVS, OBS_DIM)
+    obs = make_obs(NUM_ENVS, OBS_DIM, device=device)
     obs_groups = {"actor": ["policy"], "critic": ["policy"]}
     actor = _make_actor(obs, obs_groups, NUM_ACTIONS)
     critic = _make_critic(obs, obs_groups)
-    storage = RolloutStorage("rl", NUM_ENVS, NUM_STEPS, obs, [NUM_ACTIONS])
+    storage = RolloutStorage("rl", NUM_ENVS, NUM_STEPS, obs, [NUM_ACTIONS], device=device)
 
     defaults = dict(
         num_learning_epochs=2,
@@ -111,16 +111,19 @@ def _build_ppo(**overrides: object) -> tuple[PPO, TensorDict]:
         desired_kl=0.01,
     )
     defaults.update(overrides)
-    ppo = PPO(actor, critic, storage, **defaults)
+    ppo = PPO(actor, critic, storage, device=device, **defaults)
     return ppo, obs
 
 
-def _fill_rollout(ppo: PPO, obs: TensorDict) -> None:
+def _fill_rollout(ppo: PPO, obs: TensorDict, rewards: torch.Tensor | None = None) -> None:
     """Collect transitions for one PPO update."""
+    dones = torch.zeros(ppo.storage.num_envs, device=ppo.device)
+    if rewards is None:
+        rewards = torch.zeros_like(dones)
     with torch.no_grad():
         for _ in range(ppo.storage.num_transitions_per_env):
             ppo.act(obs)
-            ppo.process_env_step(obs, torch.zeros(NUM_ENVS), torch.zeros(NUM_ENVS), {})
+            ppo.process_env_step(obs, rewards, dones, {})
 
 
 def _build_ppo_with_shared_cnn() -> PPO:
@@ -142,6 +145,22 @@ def _build_ppo_with_shared_cnn() -> PPO:
     critic = CNNModel(obs, obs_groups, "critic", 1, hidden_dims=[32], cnns=actor.cnns)
     storage = RolloutStorage("rl", NUM_ENVS, NUM_STEPS, obs, [NUM_ACTIONS])
     return PPO(actor, critic, storage, learning_rate=1e-3)
+
+
+class TestObservationRecording:
+    """Tests for recording the observations of each step."""
+
+    def test_env_may_overwrite_observations_in_place(self) -> None:
+        """Verify the storage keeps each step's observations when the environment reuses its buffers."""
+        ppo, obs = _build_ppo()
+        with torch.no_grad():
+            for step in range(NUM_STEPS):
+                obs["policy"].fill_(step)
+                ppo.act(obs)
+                obs["policy"].fill_(-1.0)
+                ppo.process_env_step(obs, torch.zeros(NUM_ENVS), torch.zeros(NUM_ENVS), {})
+        expected = torch.arange(NUM_STEPS, dtype=torch.float).view(-1, 1, 1).expand(-1, NUM_ENVS, OBS_DIM)
+        torch.testing.assert_close(ppo.storage.observations["policy"], expected)
 
 
 class TestGAEComputation:
@@ -445,6 +464,36 @@ class TestPPOLosses:
         for actual, expected in zip(actor.parameters(), reference.parameters()):
             torch.testing.assert_close(actual.grad, expected.grad)
 
+    def test_recurrent_rnd_loss_excludes_padding(self) -> None:
+        """With recurrent models, the RND predictor must only be trained on valid (non-padded) steps."""
+        torch.manual_seed(0)
+        num_envs, num_steps, obs_dim = 2, 6, 3
+        obs = make_obs(num_envs, obs_dim)
+        obs_groups = {"actor": ["policy"], "critic": ["policy"]}
+        rnn_cfg = {"hidden_dims": [8], "rnn_hidden_dim": 8, "rnn_type": "gru"}
+        actor = RNNModel(
+            obs, obs_groups, "actor", 2, distribution_cfg={"class_name": "GaussianDistribution"}, **rnn_cfg
+        )
+        critic = RNNModel(obs, obs_groups, "critic", 1, **rnn_cfg)
+        storage = RolloutStorage("rl", num_envs, num_steps, obs, [2])
+        rnd_cfg = {**RND_CFG, "num_states": obs_dim, "weight_schedule": None}
+        ppo = PPO(actor, critic, storage, num_learning_epochs=1, num_mini_batches=1, rnd_cfg=rnd_cfg)
+        with torch.inference_mode():
+            for step in range(num_steps):
+                ppo.act(obs)
+                # observations are never all-zero, so all-zero RND states can only come from padding
+                obs = make_obs(num_envs, obs_dim) + 1.0
+                dones = torch.tensor([step == 1, False])  # env 0 is split into two trajectories
+                ppo.process_env_step(obs, torch.zeros(num_envs), dones, {})
+            ppo.compute_returns(obs)
+
+        inputs = []
+        with ppo.rnd.predictor.register_forward_pre_hook(lambda _, args: inputs.append(args[0])):
+            ppo.update()
+        states = torch.cat(inputs).reshape(-1, obs_dim)
+        assert states.shape[0] == num_envs * num_steps
+        assert not (states == 0).all(dim=-1).any()
+
     @pytest.mark.parametrize("advantage, ratio, expected", [(1.0, 1.5, -1.2), (-1.0, 0.5, 0.8), (1.0, 0.5, -0.5)])
     def test_surrogate_loss_clipping(self, advantage: float, ratio: float, expected: float) -> None:
         """The update clips probability ratios for positive and negative advantages."""
@@ -585,3 +634,81 @@ class TestSharedCNNEncoders:
         assert ppo.optimizer.state[shared]["step"] == 1
         # The first Adam step moves each parameter by the learning rate
         torch.testing.assert_close((before - shared.detach()).abs().max().item(), 1e-3, atol=1e-6, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for graph capture")
+class TestCudaGraph:
+    """Tests for capturing PPO updates in a CUDA graph."""
+
+    @pytest.mark.parametrize("schedule", ["fixed", "adaptive"])
+    def test_captured_updates_match_eager_updates(self, schedule: str) -> None:
+        """Warm-up, capture, and replay produce the same losses, learning rates, and parameters as eager updates."""
+        settings = dict(device="cuda", num_learning_epochs=3, num_mini_batches=1, schedule=schedule)
+        torch.manual_seed(0)
+        eager, obs = _build_ppo(**settings)
+        torch.manual_seed(0)
+        graph, _ = _build_ppo(use_cuda_graph=True, **settings)
+
+        for iteration in range(6):
+            rewards = torch.randn(NUM_ENVS, device="cuda")
+            results = []
+            for ppo in (eager, graph):
+                torch.manual_seed(iteration)
+                with torch.inference_mode():
+                    _fill_rollout(ppo, obs, rewards=rewards)
+                    ppo.compute_returns(obs)
+                results.append(ppo.update())
+            (eager_losses, eager_stats), (graph_losses, graph_stats) = results
+            assert graph_losses == pytest.approx(eager_losses, rel=1e-4, abs=1e-6)
+            assert graph_stats["Optimizer/learning_rate"] == pytest.approx(eager_stats["Optimizer/learning_rate"])
+        assert graph._update_graph is not None and graph._update_graph.graph is not None
+        for eager_param, graph_param in zip(eager.actor.parameters(), graph.actor.parameters()):
+            torch.testing.assert_close(graph_param, eager_param, rtol=1e-4, atol=1e-5)
+        for eager_param, graph_param in zip(eager.critic.parameters(), graph.critic.parameters()):
+            torch.testing.assert_close(graph_param, eager_param, rtol=1e-4, atol=1e-5)
+
+    def test_captured_update_does_not_synchronize(self) -> None:
+        """Replaying the captured update does not synchronize the host with the device."""
+        ppo, obs = _build_ppo(device="cuda", use_cuda_graph=True, schedule="adaptive")
+        previous_sync_debug_mode = torch.cuda.get_sync_debug_mode()
+        for _ in range(5):
+            _fill_rollout(ppo, obs)
+            ppo.compute_returns(obs)
+            if ppo._update_graph is not None and ppo._update_graph.graph is not None:
+                torch.cuda.set_sync_debug_mode("error")
+                try:
+                    ppo._update_graph()
+                finally:
+                    torch.cuda.set_sync_debug_mode(previous_sync_debug_mode)
+                ppo.storage.clear()
+            else:
+                ppo.update()
+        assert ppo._update_graph is not None and ppo._update_graph.graph is not None
+
+    def test_loading_optimizer_state_rebuilds_update_graph(self) -> None:
+        """Replay after loading a checkpoint updates the restored optimizer state."""
+        ppo, obs = _build_ppo(device="cuda", use_cuda_graph=True, num_learning_epochs=1, num_mini_batches=1)
+        for _ in range(4):
+            _fill_rollout(ppo, obs)
+            ppo.compute_returns(obs)
+            ppo.update()
+        assert ppo._update_graph is not None and ppo._update_graph.graph is not None
+
+        checkpoint = copy.deepcopy(ppo.save())
+        ppo.load(checkpoint, load_cfg=None, strict=True)
+        assert ppo._update_graph is None
+        optimizer_states = list(ppo.optimizer.state.values())
+        initial_steps = [state["step"].item() for state in optimizer_states]
+
+        for _ in range(5):
+            _fill_rollout(ppo, obs)
+            ppo.compute_returns(obs)
+            ppo.update()
+        assert ppo._update_graph is not None and ppo._update_graph.graph is not None
+        assert [state["step"].item() for state in optimizer_states] == [step + 5 for step in initial_steps]
+
+
+def test_cuda_graph_requires_cuda_device() -> None:
+    """Requesting CUDA graph capture on a CPU device raises a clear error."""
+    with pytest.raises(ValueError, match="CUDA device"):
+        _build_ppo(use_cuda_graph=True)

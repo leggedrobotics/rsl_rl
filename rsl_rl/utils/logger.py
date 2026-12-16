@@ -50,6 +50,7 @@ class Logger:
 
         # Create buffers
         self.ep_extras = []
+        self.images: dict[str, torch.Tensor] = {}
         self.step_buffers: dict[str, deque] = {}
         self.length_buffer = deque(maxlen=100)
         self.cur_step_sums: dict[str, torch.Tensor] = {}
@@ -124,6 +125,7 @@ class Logger:
                 self.ep_extras.append(extras["episode"])
             elif "log" in extras:
                 self.ep_extras.append(extras["log"])
+            self.images.update(extras.get("images", {}))
 
             # Update step stats and episode length
             for key, value in step_dict.items():
@@ -180,27 +182,31 @@ class Logger:
 
             # Log episode extras
             extras_string = ""
-            if self.ep_extras:
-                # Iterate over all keys in the episode info dictionary
-                for key in dict.fromkeys(k for ep_info in self.ep_extras for k in ep_info):
-                    infotensor = torch.tensor([], device=self.device)
-                    # Iterate over all steps
-                    for ep_info in self.ep_extras:
-                        # Handle missing, scalar, and zero dimensional tensors
-                        if key not in ep_info:
-                            continue
-                        if not isinstance(ep_info[key], torch.Tensor):
-                            ep_info[key] = torch.Tensor([ep_info[key]])
-                        if len(ep_info[key].shape) == 0:
-                            ep_info[key] = ep_info[key].unsqueeze(0)
-                        infotensor = torch.cat((infotensor, ep_info[key].to(self.device)))
-                    value = torch.mean(infotensor)
+            episode_keys = dict.fromkeys(key for ep_info in self.ep_extras for key in ep_info)
+            if episode_keys:
+                episode_means = []
+                for key in episode_keys:
+                    values = [
+                        torch.as_tensor(ep_info[key], dtype=torch.float, device=self.device).reshape(-1)
+                        for ep_info in self.ep_extras
+                        if key in ep_info
+                    ]
+                    episode_means.append(torch.cat(values).mean())
+                for key, value in zip(episode_keys, torch.stack(episode_means).tolist()):
                     if "/" in key:
                         self.writer.add_scalar(key, value, it)  # type: ignore
                         extras_string += f"""{f"{key}:":>{pad}} {value:.4f}\n"""
                     else:
                         self.writer.add_scalar("Episode/" + key, value, it)  # type: ignore
                         extras_string += f"""{f"Mean episode {key}:":>{pad}} {value:.4f}\n"""
+
+            # Log the latest image of each tag
+            for tag, image in self.images.items():
+                image = torch.as_tensor(image).cpu()
+                if image.is_floating_point():
+                    image = image.float()
+                self.writer.add_image(tag, image.numpy(), it, dataformats="HWC")
+            self.images.clear()
 
             # Log losses and stats
             for key, value in loss_dict.items():
