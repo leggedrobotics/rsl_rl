@@ -148,9 +148,9 @@ class TestRunnerConstruction:
         assert runner.alg.critic is not None
 
     def test_runner_sets_initial_iteration(self) -> None:
-        """Initial learning iteration should be zero."""
+        """A fresh runner has no completed iteration."""
         runner = _build_runner()
-        assert runner.current_learning_iteration == 0
+        assert runner.current_learning_iteration is None
 
 
 class TestLearnLoop:
@@ -171,18 +171,50 @@ class TestLearnLoop:
         runner.learn(num_learning_iterations=3)
         assert runner.current_learning_iteration == 2
 
+    def test_learn_calls_iteration_callbacks(self, tmp_path: pathlib.Path) -> None:
+        """Iteration callbacks should run once per iteration and the statistics they add should be logged."""
+        cfg = _make_train_cfg()
+        cfg["logger"] = {"class_name": ScalarRecordingWriter}
+        runner = OnPolicyRunner(DummyEnv(), cfg, log_dir=str(tmp_path), device="cpu")
+        calls = []
+
+        def callback(callback_runner: OnPolicyRunner, it: int, loss_dict: dict, stats_dict: dict) -> None:
+            calls.append((callback_runner, it, loss_dict))
+            stats_dict["Custom/iteration"] = it
+
+        runner.iteration_callbacks.append(callback)
+        runner.learn(num_learning_iterations=3)
+        assert [it for _, it, _ in calls] == [0, 1, 2]
+        assert all(callback_runner is runner and "surrogate" in loss_dict for callback_runner, _, loss_dict in calls)
+        assert runner.logger.writer.scalars["Custom/iteration"] == [(0, 0), (1, 1), (2, 2)]
+
 
 class TestSaveLoad:
     """Tests for checkpoint save and load."""
 
-    def test_save_creates_file(self) -> None:
-        """save() should create a checkpoint file at the given path."""
-        runner = _build_runner()
+    def test_resume_from_checkpoint_saved_before_training(self, tmp_path: pathlib.Path) -> None:
+        """A manual checkpoint can be saved and resumed before any iterations have completed."""
+        runner = _build_runner(log_dir=str(tmp_path))
+        runner.learn(num_learning_iterations=0)
+        assert not list(tmp_path.glob("*.pt"))
+
+        path = str(tmp_path / "pretraining.pt")
+        runner.save(path)
+        resumed = _build_runner()
+        resumed.load(path)
+        assert resumed.current_learning_iteration is None
+        resumed.learn(num_learning_iterations=1)
+        assert resumed.current_learning_iteration == 0
+
+    def test_resume_from_first_automatic_checkpoint(self, tmp_path: pathlib.Path) -> None:
+        """The checkpoint for completed iteration zero resumes at iteration one."""
+        runner = _build_runner(log_dir=str(tmp_path))
         runner.learn(num_learning_iterations=1)
-        with tempfile.NamedTemporaryFile(suffix=".pt") as f:
-            runner.save(f.name)
-            data = torch.load(f.name, weights_only=False, map_location="cpu")
-            assert "iter" in data
+        resumed = _build_runner()
+        resumed.load(str(tmp_path / "model_0.pt"))
+        assert resumed.current_learning_iteration == 0
+        resumed.learn(num_learning_iterations=1)
+        assert resumed.current_learning_iteration == 1
 
     @pytest.mark.parametrize("model_type", ["mlp", "rnn", "cnn"])
     def test_load_restores_parameters(self, model_type: str) -> None:
@@ -217,6 +249,25 @@ class TestSaveLoad:
 
             runner.load(f.name)
             assert runner.current_learning_iteration == saved_iter
+
+    def test_resume_continues_after_saved_iteration(self, tmp_path: pathlib.Path) -> None:
+        """Resuming from a checkpoint should not re-run the saved iteration."""
+        runner = _build_runner()
+        runner.learn(num_learning_iterations=3)  # iterations 0, 1, 2
+        path = str(tmp_path / "model_2.pt")
+        runner.save(path)
+        resumed = _build_runner()
+        resumed.load(path)
+        assert resumed.current_learning_iteration == 2
+        resumed.learn(num_learning_iterations=2)  # iterations 3, 4
+        assert resumed.current_learning_iteration == 4
+
+    def test_consecutive_learn_calls_do_not_repeat_iterations(self) -> None:
+        """Calling learn() twice should continue the iteration count."""
+        runner = _build_runner()
+        runner.learn(num_learning_iterations=2)  # iterations 0, 1
+        runner.learn(num_learning_iterations=2)  # iterations 2, 3
+        assert runner.current_learning_iteration == 3
 
     def test_load_restores_normalization_stats(self) -> None:
         """Running-mean stats should be identical after save and load."""
@@ -309,6 +360,16 @@ class LifecycleRecordingWriter(LogWriter):
         self.calls.append("abort")
 
 
+class ScalarRecordingWriter(LogWriter):
+    """LogWriter that records logged scalars by tag."""
+
+    def __init__(self, log_dir: str) -> None:  # noqa: D107
+        self.scalars: dict[str, list[tuple[int, float]]] = {}
+
+    def add_scalar(self, tag: str, scalar_value: float, global_step: int) -> None:  # noqa: D102
+        self.scalars.setdefault(tag, []).append((global_step, scalar_value))
+
+
 class InterruptedEnv(DummyEnv):
     """DummyEnv whose step raises as if the user pressed Ctrl-C."""
 
@@ -335,3 +396,53 @@ class TestLoggingWriterLifecycle:
         runner = OnPolicyRunner(DummyEnv(), cfg, log_dir=str(tmp_path), device="cpu")
         runner.learn(num_learning_iterations=2)
         assert runner.logger.writer.calls == ["stop"]
+
+
+def test_jit_export_uses_evaluation_mode(tmp_path: pathlib.Path) -> None:
+    """Deployment modules use evaluation-mode statistics."""
+    runner = _build_runner()
+    runner.export_policy_to_jit(str(tmp_path))
+    assert not torch.jit.load(str(tmp_path / "policy.pt")).training
+
+
+def test_tensor_episode_length_limits() -> None:
+    """Floating per-environment limits preserve the environment's integer buffer dtype and bounds."""
+    runner = _build_runner()
+    runner.env.max_episode_length = torch.tensor([1.5, 2.25, 3.75, 8.5])
+    runner.env.episode_length_buf = torch.zeros(NUM_ENVS, dtype=torch.int32)
+    runner.learn(0, init_at_random_ep_len=True)
+    assert runner.env.episode_length_buf.dtype == torch.int32
+    assert (runner.env.episode_length_buf >= 0).all()
+    assert (runner.env.episode_length_buf < runner.env.max_episode_length).all()
+
+
+def test_load_without_optimizer_restores_models_and_iteration(tmp_path: pathlib.Path) -> None:
+    """Fresh optimizer state can accompany a full checkpoint model restore."""
+    runner = _build_runner()
+    runner.learn(1)
+    runner.current_learning_iteration = 7
+    path = str(tmp_path / "model.pt")
+    runner.save(path)
+    restored = _build_runner()
+    load_cfg = restored.alg.get_default_load_cfg()
+    load_cfg["optimizer"] = False
+    restored.load(path, load_cfg=load_cfg)
+    assert restored.current_learning_iteration == 7
+    assert not restored.alg.optimizer.state
+    for expected, actual in zip(runner.alg.actor.parameters(), restored.alg.actor.parameters()):
+        torch.testing.assert_close(actual, expected)
+
+
+def test_nonfinite_environment_outputs_raise_before_the_update() -> None:
+    """NaN rewards are reported at the end of the rollout, before the policy is updated."""
+
+    class NanRewardEnv(DummyEnv):
+        def step(self, actions: torch.Tensor) -> tuple[TensorDict, torch.Tensor, torch.Tensor, dict]:
+            obs, rewards, dones, extras = super().step(actions)
+            return obs, torch.full_like(rewards, torch.nan), dones, extras
+
+    runner = OnPolicyRunner(NanRewardEnv(), _make_train_cfg())
+    before = [p.detach().clone() for p in runner.alg.actor.parameters()]
+    with pytest.raises(ValueError, match="rewards"):
+        runner.learn(1)
+    assert all(torch.equal(a, b) for a, b in zip(before, runner.alg.actor.parameters()))

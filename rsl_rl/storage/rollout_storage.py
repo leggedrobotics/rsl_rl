@@ -31,7 +31,8 @@ class RolloutStorage:
         def __init__(self) -> None:
             """Initialize an empty transition container."""
             self.observations: TensorDict | None = None
-            """Observations at the current step."""
+            """Observations at the current step. If :meth:`RolloutStorage.add_observations` already added observations
+            to the storage directly, this field should be None to avoid redundant copies."""
 
             self.actions: torch.Tensor | None = None
             """Actions taken at the current step."""
@@ -170,6 +171,14 @@ class RolloutStorage:
         # Counter for the number of transitions stored
         self.step = 0
 
+    def add_observations(self, obs: TensorDict) -> TensorDict:
+        """Copy the observations at the current step into the storage and return the stored copy.
+
+        Algorithms call this before the environment steps, so that the environment may overwrite its observation
+        buffers in place.
+        """
+        return self.observations[self.step].copy_(obs)  # type: ignore
+
     def add_transition(self, transition: Transition) -> None:
         """Add one transition to the storage at the current step index."""
         # Check if the transition is valid
@@ -177,7 +186,8 @@ class RolloutStorage:
             raise OverflowError("Rollout buffer overflow! You should call clear() before adding new transitions.")
 
         # Core
-        self.observations[self.step].copy_(transition.observations)
+        if transition.observations is not None:
+            self.observations[self.step].copy_(transition.observations)
         self.actions[self.step].copy_(transition.actions)  # type: ignore
         self.rewards[self.step].copy_(transition.rewards.view(-1, 1))
         self.dones[self.step].copy_(transition.dones.view(-1, 1))

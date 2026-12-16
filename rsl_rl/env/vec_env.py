@@ -49,8 +49,8 @@ class VecEnv(ABC):
             The observations from the environment.
 
         .. note::
-            The returned TensorDict and its tensors must remain unchanged until the transition associated with the next
-            environment step has been copied into rollout storage.
+            The environment may return its own observation buffers and overwrite them in place on the next
+            :meth:`step` call. The implemented algorithms copy observations before calling :meth:`step`.
         """
         raise NotImplementedError
 
@@ -62,10 +62,12 @@ class VecEnv(ABC):
             actions: Input actions to apply. Shape: (num_envs, num_actions)
 
         Returns:
-            observations: Observations from the environment.
-            rewards: Rewards from the environment. Shape: (num_envs,)
-            dones: Done flags from the environment. Shape: (num_envs,)
-            extras: Extra information from the environment.
+            A tuple containing:
+
+            - observations: Observations from the environment.
+            - rewards: Rewards from the environment. Shape: (num_envs,)
+            - dones: Done flags from the environment. Shape: (num_envs,)
+            - extras: Extra information from the environment.
 
         Observations:
             The observations TensorDict usually contains multiple observation groups. The `obs_groups`
@@ -83,20 +85,29 @@ class VecEnv(ABC):
             `rsl_rl/utils/utils.py`, which provides detailed information on the expected configuration.
 
             .. note::
-                Do not modify the TensorDict or tensors returned by the previous `step()` call in place. The algorithm
-                retains that observation reference until `process_env_step()` copies it into rollout storage after this
-                method returns.
+                The environment may overwrite observation buffers returned by :meth:`get_observations` or a previous
+                :meth:`step` call in place. The built-in algorithms copy the observations they keep before stepping
+                the environment.
 
         Extras:
-            The extras dictionary includes metrics such as the episode reward, episode length, etc. The following
-            dictionary keys are used by rsl_rl:
+            The extras dictionary provides additional transition data and optional metrics for logging. rsl_rl uses
+            the following keys:
 
-            - "time_outs" (torch.Tensor): Timeouts for the environments. These correspond to terminations that
-               happen due to time limits and not due to the environment reaching a terminal state. This is useful
-               for environments that have a fixed episode length.
+            - "time_outs" (torch.Tensor): Boolean flags of shape ``(num_envs,)``. ``True`` when an episode ends
+              because it reaches a time limit without reaching a terminal state. This distinguishes timeouts from
+              terminal states.
+
+            - "final_obs" (TensorDict): Observations after the final action of each episode, before resets, post-step
+              events, or command resampling. SAC requires this key whenever an environment is done, so it can store
+              the correct next observation for that transition. Include the groups used by the actor and critics,
+              with the same shapes and device as the returned observations. Entries for environments that are not
+              done are ignored. Keep the tensors unchanged until ``process_env_step()`` has recorded the transition.
 
             - "log" (dict[str, float | torch.Tensor]): Additional information for logging and debugging purposes.
                The key should be a string and start with "/" for namespacing. The value can be a scalar or a
                tensor. If it is a tensor, the mean of the tensor is used for logging.
+
+            - "images" (dict[str, torch.Tensor]): Images to log, keyed by tag, with shape ``(H, W, C)`` and values in
+              ``[0, 255]`` (uint8) or ``[0, 1]`` (float). The latest image of each tag is logged once per iteration.
         """
         raise NotImplementedError

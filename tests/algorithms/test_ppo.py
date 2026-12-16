@@ -51,13 +51,13 @@ def _make_critic(obs: TensorDict, obs_groups: dict, **kwargs: object) -> MLPMode
     return MLPModel(obs, obs_groups, "critic", 1, **defaults)
 
 
-def _build_ppo(**overrides: object) -> tuple[PPO, TensorDict]:
+def _build_ppo(*, device: str = "cpu", **overrides: object) -> tuple[PPO, TensorDict]:
     """Build a PPO instance with small networks for testing."""
-    obs = make_obs(NUM_ENVS, OBS_DIM)
+    obs = make_obs(NUM_ENVS, OBS_DIM, device=device)
     obs_groups = {"actor": ["policy"], "critic": ["policy"]}
     actor = _make_actor(obs, obs_groups, NUM_ACTIONS)
     critic = _make_critic(obs, obs_groups)
-    storage = RolloutStorage("rl", NUM_ENVS, NUM_STEPS, obs, [NUM_ACTIONS])
+    storage = RolloutStorage("rl", NUM_ENVS, NUM_STEPS, obs, [NUM_ACTIONS], device=device)
 
     defaults = dict(
         num_learning_epochs=2,
@@ -73,16 +73,19 @@ def _build_ppo(**overrides: object) -> tuple[PPO, TensorDict]:
         desired_kl=0.01,
     )
     defaults.update(overrides)
-    ppo = PPO(actor, critic, storage, **defaults)
+    ppo = PPO(actor, critic, storage, device=device, **defaults)
     return ppo, obs
 
 
-def _fill_rollout(ppo: PPO, obs: TensorDict) -> None:
+def _fill_rollout(ppo: PPO, obs: TensorDict, rewards: torch.Tensor | None = None) -> None:
     """Collect transitions for one PPO update."""
+    dones = torch.zeros(ppo.storage.num_envs, device=ppo.device)
+    if rewards is None:
+        rewards = torch.zeros_like(dones)
     with torch.no_grad():
         for _ in range(ppo.storage.num_transitions_per_env):
             ppo.act(obs)
-            ppo.process_env_step(obs, torch.zeros(NUM_ENVS), torch.zeros(NUM_ENVS), {})
+            ppo.process_env_step(obs, rewards, dones, {})
 
 
 def _build_ppo_with_shared_cnn() -> PPO:
@@ -104,6 +107,22 @@ def _build_ppo_with_shared_cnn() -> PPO:
     critic = CNNModel(obs, obs_groups, "critic", 1, hidden_dims=[32], cnns=actor.cnns)
     storage = RolloutStorage("rl", NUM_ENVS, NUM_STEPS, obs, [NUM_ACTIONS])
     return PPO(actor, critic, storage, learning_rate=1e-3)
+
+
+class TestObservationRecording:
+    """Tests for recording the observations of each step."""
+
+    def test_env_may_overwrite_observations_in_place(self) -> None:
+        """Verify the storage keeps each step's observations when the environment reuses its buffers."""
+        ppo, obs = _build_ppo()
+        with torch.no_grad():
+            for step in range(NUM_STEPS):
+                obs["policy"].fill_(step)
+                ppo.act(obs)
+                obs["policy"].fill_(-1.0)
+                ppo.process_env_step(obs, torch.zeros(NUM_ENVS), torch.zeros(NUM_ENVS), {})
+        expected = torch.arange(NUM_STEPS, dtype=torch.float).view(-1, 1, 1).expand(-1, NUM_ENVS, OBS_DIM)
+        torch.testing.assert_close(ppo.storage.observations["policy"], expected)
 
 
 class TestGAEComputation:
@@ -132,7 +151,7 @@ class TestGAEComputation:
             ppo.compute_returns(obs)
 
         torch.testing.assert_close(storage.advantages, torch.full((1, 1, 1), 2.0))
-        losses = ppo.update()
+        losses, _ = ppo.update()
         assert all(torch.isfinite(torch.tensor(value)) for value in losses.values())
         assert losses["surrogate"] == pytest.approx(-2.0)
 
@@ -275,7 +294,9 @@ class TestTimeoutBootstrapping:
         time_outs = torch.zeros(NUM_ENVS)
         time_outs[0] = 1.0  # Only env 0 times out
 
-        ppo.process_env_step(obs, raw_reward, dones, {"time_outs": time_outs})
+        step_dict = ppo.process_env_step(obs, raw_reward, dones, {"time_outs": time_outs})
+        assert set(step_dict) == {"Training/mean_reward"}
+        torch.testing.assert_close(step_dict["Training/mean_reward"], raw_reward)
 
         # The stored reward for env 0 should be: 1.0 + gamma * value[0]
         stored_reward_env0 = ppo.storage.rewards[0, 0, 0].item()
@@ -285,6 +306,25 @@ class TestTimeoutBootstrapping:
         # Env 1 should have raw reward only
         stored_reward_env1 = ppo.storage.rewards[0, 1, 0].item()
         assert abs(stored_reward_env1 - 1.0) < 1e-5
+
+    def test_rnd_step_metrics_exclude_timeout_bootstrap(self) -> None:
+        """Logged rewards include RND contributions without the value bootstrap used for training."""
+        ppo, obs = _build_ppo(rnd_cfg=RND_CFG)
+        ppo.act(obs)
+        intrinsic_rewards = torch.arange(NUM_ENVS, dtype=torch.float)
+        ppo.rnd.get_intrinsic_reward = lambda _obs: intrinsic_rewards
+        rewards = torch.ones(NUM_ENVS)
+        step_dict = ppo.process_env_step(obs, rewards, torch.ones(NUM_ENVS), {"time_outs": torch.ones(NUM_ENVS)})
+
+        assert set(step_dict) == {
+            "Training/mean_reward",
+            "Rnd/mean_extrinsic_reward",
+            "Rnd/mean_intrinsic_reward",
+        }
+        torch.testing.assert_close(step_dict["Training/mean_reward"], rewards + intrinsic_rewards)
+        torch.testing.assert_close(step_dict["Rnd/mean_extrinsic_reward"], rewards)
+        torch.testing.assert_close(step_dict["Rnd/mean_intrinsic_reward"], intrinsic_rewards)
+        torch.testing.assert_close(rewards, torch.ones(NUM_ENVS))
 
 
 class TestNormalizationUpdates:
@@ -377,10 +417,44 @@ class TestPPOLosses:
         ).mean()
         expected_loss.backward()
 
-        losses = ppo.update()
+        losses, stats = ppo.update()
         torch.testing.assert_close(losses["surrogate"], expected_loss.item(), atol=1e-6, rtol=1e-5)
+        assert "entropy" in losses
+        assert "Model/mean_policy_entropy" not in stats
+        assert stats["Optimizer/learning_rate"] == ppo.learning_rate
+        assert stats["Model/mean_policy_std"] == ppo.actor.output_std.mean().item()
         for actual, expected in zip(actor.parameters(), reference.parameters()):
             torch.testing.assert_close(actual.grad, expected.grad)
+
+    def test_recurrent_rnd_loss_excludes_padding(self) -> None:
+        """With recurrent models, the RND predictor must only be trained on valid (non-padded) steps."""
+        torch.manual_seed(0)
+        num_envs, num_steps, obs_dim = 2, 6, 3
+        obs = make_obs(num_envs, obs_dim)
+        obs_groups = {"actor": ["policy"], "critic": ["policy"]}
+        rnn_cfg = {"hidden_dims": [8], "rnn_hidden_dim": 8, "rnn_type": "gru"}
+        actor = RNNModel(
+            obs, obs_groups, "actor", 2, distribution_cfg={"class_name": "GaussianDistribution"}, **rnn_cfg
+        )
+        critic = RNNModel(obs, obs_groups, "critic", 1, **rnn_cfg)
+        storage = RolloutStorage("rl", num_envs, num_steps, obs, [2])
+        rnd_cfg = {**RND_CFG, "num_states": obs_dim, "weight_schedule": None}
+        ppo = PPO(actor, critic, storage, num_learning_epochs=1, num_mini_batches=1, rnd_cfg=rnd_cfg)
+        with torch.inference_mode():
+            for step in range(num_steps):
+                ppo.act(obs)
+                # observations are never all-zero, so all-zero RND states can only come from padding
+                obs = make_obs(num_envs, obs_dim) + 1.0
+                dones = torch.tensor([step == 1, False])  # env 0 is split into two trajectories
+                ppo.process_env_step(obs, torch.zeros(num_envs), dones, {})
+            ppo.compute_returns(obs)
+
+        inputs = []
+        with ppo.rnd.predictor.register_forward_pre_hook(lambda _, args: inputs.append(args[0])):
+            ppo.update()
+        states = torch.cat(inputs).reshape(-1, obs_dim)
+        assert states.shape[0] == num_envs * num_steps
+        assert not (states == 0).all(dim=-1).any()
 
     @pytest.mark.parametrize("advantage, ratio, expected", [(1.0, 1.5, -1.2), (-1.0, 0.5, 0.8), (1.0, 0.5, -0.5)])
     def test_surrogate_loss_clipping(self, advantage: float, ratio: float, expected: float) -> None:
@@ -390,7 +464,7 @@ class TestPPOLosses:
         ppo.storage.actions_log_prob.sub_(torch.log(torch.tensor(ratio)))
         ppo.storage.advantages.fill_(advantage)
 
-        losses = ppo.update()
+        losses, _ = ppo.update()
 
         assert losses["surrogate"] == pytest.approx(expected)
 
@@ -404,7 +478,7 @@ class TestPPOLosses:
         ppo.storage.returns.copy_(ppo.storage.values + return_offset)
         ppo.storage.values.sub_(1.0)
 
-        losses = ppo.update()
+        losses, _ = ppo.update()
 
         assert losses["value"] == pytest.approx(expected, abs=1e-6)
 
@@ -455,7 +529,7 @@ class TestMixedPrecision:
         ppo.compute_returns(obs)
 
         before = [p.clone() for p in ppo.actor.parameters()]
-        loss_dict = ppo.update()
+        loss_dict, _ = ppo.update()
 
         assert all(torch.isfinite(torch.tensor(v)) for v in loss_dict.values())
         after = list(ppo.actor.parameters())
@@ -475,6 +549,25 @@ class TestCheckpoint:
         assert restored.rnd.update_counter == 3
         restored.rnd.get_intrinsic_reward(obs)
         assert restored.rnd.weight == 0.25
+
+    def test_selected_rnd_restores_its_optimizer_with_fresh_policy_optimizer(self) -> None:
+        """The policy optimizer flag preserves the existing independent RND selection semantics."""
+        source, _ = _build_ppo(rnd_cfg=RND_CFG)
+        for optimizer in (source.optimizer, source.rnd.optimizer):
+            for group in optimizer.param_groups:
+                for parameter in group["params"]:
+                    parameter.grad = torch.ones_like(parameter)
+            optimizer.step()
+        checkpoint = source.save()
+        restored, _ = _build_ppo(rnd_cfg=RND_CFG)
+        load_cfg = restored.get_default_load_cfg()
+        load_cfg["optimizer"] = False
+        restored.load(checkpoint, load_cfg, strict=True)
+        assert not restored.optimizer.state
+        assert len(restored.rnd.optimizer.state) == len(source.rnd.optimizer.state) > 0
+        for actual, expected in zip(restored.rnd.optimizer.state.values(), source.rnd.optimizer.state.values()):
+            for key in expected:
+                torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
 
     def test_legacy_checkpoint_without_rnd_counter_loads(self) -> None:
         """Checkpoints saved before the RND counter was stored should still load."""
@@ -503,3 +596,81 @@ class TestSharedCNNEncoders:
         assert ppo.optimizer.state[shared]["step"] == 1
         # The first Adam step moves each parameter by the learning rate
         torch.testing.assert_close((before - shared.detach()).abs().max().item(), 1e-3, atol=1e-6, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for graph capture")
+class TestCudaGraph:
+    """Tests for capturing PPO updates in a CUDA graph."""
+
+    @pytest.mark.parametrize("schedule", ["fixed", "adaptive"])
+    def test_captured_updates_match_eager_updates(self, schedule: str) -> None:
+        """Warm-up, capture, and replay produce the same losses, learning rates, and parameters as eager updates."""
+        settings = dict(device="cuda", num_learning_epochs=3, num_mini_batches=1, schedule=schedule)
+        torch.manual_seed(0)
+        eager, obs = _build_ppo(**settings)
+        torch.manual_seed(0)
+        graph, _ = _build_ppo(use_cuda_graph=True, **settings)
+
+        for iteration in range(6):
+            rewards = torch.randn(NUM_ENVS, device="cuda")
+            results = []
+            for ppo in (eager, graph):
+                torch.manual_seed(iteration)
+                with torch.inference_mode():
+                    _fill_rollout(ppo, obs, rewards=rewards)
+                    ppo.compute_returns(obs)
+                results.append(ppo.update())
+            (eager_losses, eager_stats), (graph_losses, graph_stats) = results
+            assert graph_losses == pytest.approx(eager_losses, rel=1e-4, abs=1e-6)
+            assert graph_stats["Optimizer/learning_rate"] == pytest.approx(eager_stats["Optimizer/learning_rate"])
+        assert graph._update_graph is not None and graph._update_graph.graph is not None
+        for eager_param, graph_param in zip(eager.actor.parameters(), graph.actor.parameters()):
+            torch.testing.assert_close(graph_param, eager_param, rtol=1e-4, atol=1e-5)
+        for eager_param, graph_param in zip(eager.critic.parameters(), graph.critic.parameters()):
+            torch.testing.assert_close(graph_param, eager_param, rtol=1e-4, atol=1e-5)
+
+    def test_captured_update_does_not_synchronize(self) -> None:
+        """Replaying the captured update does not synchronize the host with the device."""
+        ppo, obs = _build_ppo(device="cuda", use_cuda_graph=True, schedule="adaptive")
+        previous_sync_debug_mode = torch.cuda.get_sync_debug_mode()
+        for _ in range(5):
+            _fill_rollout(ppo, obs)
+            ppo.compute_returns(obs)
+            if ppo._update_graph is not None and ppo._update_graph.graph is not None:
+                torch.cuda.set_sync_debug_mode("error")
+                try:
+                    ppo._update_graph()
+                finally:
+                    torch.cuda.set_sync_debug_mode(previous_sync_debug_mode)
+                ppo.storage.clear()
+            else:
+                ppo.update()
+        assert ppo._update_graph is not None and ppo._update_graph.graph is not None
+
+    def test_loading_optimizer_state_rebuilds_update_graph(self) -> None:
+        """Replay after loading a checkpoint updates the restored optimizer state."""
+        ppo, obs = _build_ppo(device="cuda", use_cuda_graph=True, num_learning_epochs=1, num_mini_batches=1)
+        for _ in range(4):
+            _fill_rollout(ppo, obs)
+            ppo.compute_returns(obs)
+            ppo.update()
+        assert ppo._update_graph is not None and ppo._update_graph.graph is not None
+
+        checkpoint = copy.deepcopy(ppo.save())
+        ppo.load(checkpoint, load_cfg=None, strict=True)
+        assert ppo._update_graph is None
+        optimizer_states = list(ppo.optimizer.state.values())
+        initial_steps = [state["step"].item() for state in optimizer_states]
+
+        for _ in range(5):
+            _fill_rollout(ppo, obs)
+            ppo.compute_returns(obs)
+            ppo.update()
+        assert ppo._update_graph is not None and ppo._update_graph.graph is not None
+        assert [state["step"].item() for state in optimizer_states] == [step + 5 for step in initial_steps]
+
+
+def test_cuda_graph_requires_cuda_device() -> None:
+    """Requesting CUDA graph capture on a CPU device raises a clear error."""
+    with pytest.raises(ValueError, match="CUDA device"):
+        _build_ppo(use_cuda_graph=True)

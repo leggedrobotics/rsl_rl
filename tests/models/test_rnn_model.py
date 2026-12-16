@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import pathlib
 import tempfile
 import torch
 from tensordict import TensorDict
@@ -15,6 +16,7 @@ import onnx
 import pytest
 
 from rsl_rl.models import RNNModel
+from rsl_rl.modules import ResidualMLP
 from tests.conftest import make_obs
 
 NUM_ENVS = 4
@@ -36,6 +38,23 @@ def _make_rnn_model(rnn_type: str = "gru", **kwargs: object) -> tuple[RNNModel, 
     defaults.update(kwargs)
     model = RNNModel(obs, obs_groups, "actor", NUM_ACTIONS, **defaults)
     return model, obs
+
+
+def test_custom_network_forward_and_export() -> None:
+    """A custom network consumes recurrent features, propagates gradients, and supports deterministic export."""
+    model, obs = _make_rnn_model(network_cfg={"class_name": "ResidualMLP", "hidden_dim": 8, "num_blocks": 1})
+    assert isinstance(model.mlp, ResidualMLP)
+    outputs = model(obs)
+    assert outputs.shape == (NUM_ENVS, NUM_ACTIONS)
+    outputs.square().mean().backward()
+    assert any(parameter.grad is not None and parameter.grad.abs().sum() > 0 for parameter in model.rnn.parameters())
+
+    model.eval()
+    model.reset()
+    expected = model(obs[:1]).detach()
+    exported = torch.jit.script(model.as_jit())
+    exported.reset()
+    torch.testing.assert_close(exported(obs["policy"][:1]), expected)
 
 
 class TestHiddenStateReset:
@@ -200,7 +219,8 @@ class TestRNNModelJITExport:
         assert torch.allclose(original_output, jit_output, atol=1e-5), f"JIT stochastic export mismatch for {rnn_type}"
 
     @pytest.mark.parametrize("rnn_type", ["gru", "lstm"])
-    def test_jit_export_sequential_consistency(self, rnn_type: str) -> None:
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+    def test_jit_export_sequential_consistency(self, tmp_path: pathlib.Path, rnn_type: str, dtype: torch.dtype) -> None:
         """JIT model should accumulate hidden state across steps, matching original multi-step behavior."""
         obs = make_obs(1, OBS_DIM)
         model = RNNModel(
@@ -215,9 +235,13 @@ class TestRNNModelJITExport:
             rnn_num_layers=1,
             distribution_cfg={"class_name": "GaussianDistribution", "init_std": 1.0, "std_type": "scalar"},
         )
-        model.eval()
+        model.to(dtype=dtype).eval()
+        obs = obs.to(dtype=dtype)
 
         jit_model = torch.jit.script(model.as_jit())
+        path = tmp_path / "policy.pt"
+        torch.jit.save(jit_model, path)
+        jit_model = torch.jit.load(path)
         jit_model.reset()
         obs_concat = torch.cat([obs[g] for g in model.obs_groups], dim=-1)
 
@@ -225,7 +249,13 @@ class TestRNNModelJITExport:
             original_out = model(obs, stochastic_output=False).detach()
             jit_out = jit_model(obs_concat)
 
-        assert torch.allclose(original_out, jit_out, atol=1e-5), f"JIT sequential mismatch for {rnn_type}"
+            assert torch.allclose(original_out, jit_out, atol=1e-5), f"JIT sequential mismatch for {rnn_type}"
+
+        model.reset()
+        jit_model.reset()
+        original_out = model(obs, stochastic_output=False).detach()
+        jit_out = jit_model(obs_concat)
+        assert torch.allclose(original_out, jit_out, atol=1e-5), f"JIT reset mismatch for {rnn_type}"
 
 
 @pytest.mark.filterwarnings("ignore:.*legacy TorchScript.*:DeprecationWarning")
@@ -255,6 +285,7 @@ class TestRNNModelONNXExport:
 
         onnx_model = model.as_onnx()
         onnx_model.eval()
+        assert len(onnx_model(*onnx_model.get_dummy_inputs())) == len(onnx_model.output_names)
 
         with tempfile.NamedTemporaryFile(suffix=".onnx") as f:
             torch.onnx.export(

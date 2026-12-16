@@ -36,6 +36,7 @@ class RNNModel(MLPModel):
         hidden_dims: tuple[int, ...] | list[int] = (256, 256, 256),
         activation: str = "elu",
         obs_normalization: bool = False,
+        network_cfg: dict | None = None,
         distribution_cfg: dict | None = None,
         rnn_type: str = "lstm",
         rnn_hidden_dim: int = 256,
@@ -51,6 +52,7 @@ class RNNModel(MLPModel):
             hidden_dims: Hidden dimensions of the MLP.
             activation: Activation function of the MLP.
             obs_normalization: Whether to normalize the observations before feeding them to the MLP.
+            network_cfg: Configuration dictionary for the network after the RNN. ``None`` uses the default MLP.
             distribution_cfg: Configuration dictionary for the output distribution.
             rnn_type: Type of RNN to use ("lstm" or "gru").
             rnn_hidden_dim: Dimension of the RNN hidden state.
@@ -67,6 +69,7 @@ class RNNModel(MLPModel):
             hidden_dims,
             activation,
             obs_normalization,
+            network_cfg,
             distribution_cfg,
         )
 
@@ -127,7 +130,10 @@ class _TorchGRUModel(nn.Module):
         else:
             self.deterministic_output = nn.Identity()
         self.rnn.cpu()
-        self.register_buffer("hidden_state", torch.zeros(self.rnn.num_layers, 1, self.rnn.hidden_size))
+        self.register_buffer(
+            "hidden_state",
+            self.rnn.weight_ih_l0.new_zeros((self.rnn.num_layers, 1, self.rnn.hidden_size)),  # type: ignore
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Run one GRU inference step and update hidden states."""
@@ -157,8 +163,14 @@ class _TorchLSTMModel(nn.Module):
             self.deterministic_output = model.distribution.as_deterministic_output_module()
         else:
             self.deterministic_output = nn.Identity()
-        self.register_buffer("hidden_state", torch.zeros(self.rnn.num_layers, 1, self.rnn.hidden_size))
-        self.register_buffer("cell_state", torch.zeros(self.rnn.num_layers, 1, self.rnn.hidden_size))
+        self.register_buffer(
+            "hidden_state",
+            self.rnn.weight_ih_l0.new_zeros((self.rnn.num_layers, 1, self.rnn.hidden_size)),  # type: ignore
+        )
+        self.register_buffer(
+            "cell_state",
+            self.rnn.weight_ih_l0.new_zeros((self.rnn.num_layers, 1, self.rnn.hidden_size)),  # type: ignore
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Run one LSTM inference step and update hidden and cell states."""
@@ -207,7 +219,7 @@ class _OnnxRNNModel(nn.Module):
 
     def forward(
         self, obs: torch.Tensor, h_in: torch.Tensor, c_in: torch.Tensor | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, ...]:
         """Run deterministic inference for ONNX export."""
         x = self.obs_normalizer(obs)
 
@@ -222,7 +234,7 @@ class _OnnxRNNModel(nn.Module):
             x = x.squeeze(0)
             out = self.mlp(x)
             out = self.deterministic_output(out)
-            return out, h, None
+            return out, h
 
     def get_dummy_inputs(self) -> tuple[torch.Tensor, ...]:
         """Return representative dummy inputs for ONNX tracing."""

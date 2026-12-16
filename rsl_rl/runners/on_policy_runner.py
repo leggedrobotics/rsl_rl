@@ -9,11 +9,12 @@ from __future__ import annotations
 import os
 import time
 import torch
+from typing import Callable
 
 from rsl_rl.algorithms import PPO
 from rsl_rl.env import VecEnv
 from rsl_rl.models import MLPModel
-from rsl_rl.utils import check_nan, resolve_callable
+from rsl_rl.utils import find_nonfinite, raise_if_nonfinite, resolve_callable
 from rsl_rl.utils.logger import Logger
 
 
@@ -51,15 +52,22 @@ class OnPolicyRunner:
             device=self.device,
         )
 
-        self.current_learning_iteration = 0
+        self.current_learning_iteration: int | None = None
+        self.iteration_callbacks: list[Callable[[OnPolicyRunner, int, dict, dict], None]] = []
 
     def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False) -> None:
         """Run the learning loop for the specified number of iterations."""
         # Randomize initial episode lengths (for exploration)
         if init_at_random_ep_len:
-            self.env.episode_length_buf = torch.randint_like(
-                self.env.episode_length_buf, high=int(self.env.max_episode_length)
-            )
+            if isinstance(self.env.max_episode_length, torch.Tensor):
+                self.env.episode_length_buf = (
+                    torch.rand_like(self.env.episode_length_buf, dtype=torch.float)
+                    * self.env.max_episode_length.to(self.env.episode_length_buf.device)
+                ).to(self.env.episode_length_buf.dtype)
+            else:
+                self.env.episode_length_buf = torch.randint_like(
+                    self.env.episode_length_buf, high=int(self.env.max_episode_length)
+                )
 
         # Start learning
         obs = self.env.get_observations().to(self.device)
@@ -74,29 +82,32 @@ class OnPolicyRunner:
         self.logger.init_logging_writer()
 
         # Start training
-        start_it = self.current_learning_iteration
+        start_it = 0 if self.current_learning_iteration is None else self.current_learning_iteration + 1
         total_it = start_it + num_learning_iterations
         try:
             for it in range(start_it, total_it):
                 start = time.time()
                 # Rollout
                 with torch.inference_mode():
+                    nonfinite: dict[str, torch.Tensor] = {}
                     for _ in range(self.cfg["num_steps_per_env"]):
                         # Sample actions
                         actions = self.alg.act(obs)
                         # Step the environment
                         obs, rewards, dones, extras = self.env.step(actions.to(self.env.device))
-                        # Check for NaN or Inf values from the environment
+                        # Record NaN or Inf values from the environment
                         if self.cfg.get("check_for_nan", True):
-                            check_nan(obs, rewards, dones)
+                            for source, flag in find_nonfinite(obs, rewards, dones, extras).items():
+                                nonfinite[source] = nonfinite[source] | flag if source in nonfinite else flag
                         # Move to device
                         obs, rewards, dones = (obs.to(self.device), rewards.to(self.device), dones.to(self.device))
                         # Process the step
-                        self.alg.process_env_step(obs, rewards, dones, extras)
-                        # Extract intrinsic rewards if RND is used (only for logging)
-                        intrinsic_rewards = self.alg.intrinsic_rewards if self.cfg["algorithm"].get("rnd_cfg") else None
+                        step_dict = self.alg.process_env_step(obs, rewards, dones, extras)
                         # Book keeping
-                        self.logger.process_env_step(rewards, dones, extras, intrinsic_rewards)
+                        self.logger.process_env_step(dones, extras, step_dict)
+
+                    # Raise if the environment returned NaN or Inf values
+                    raise_if_nonfinite(nonfinite)
 
                     stop = time.time()
                     collect_time = stop - start
@@ -106,11 +117,15 @@ class OnPolicyRunner:
                     self.alg.compute_returns(obs)
 
                 # Update policy
-                loss_dict = self.alg.update()
+                loss_dict, stats_dict = self.alg.update()
 
                 stop = time.time()
                 learn_time = stop - start
                 self.current_learning_iteration = it
+
+                # Call external functions if registered
+                for callback in self.iteration_callbacks:
+                    callback(self, it, loss_dict, stats_dict)
 
                 # Log information
                 self.logger.log(
@@ -120,9 +135,7 @@ class OnPolicyRunner:
                     collect_time=collect_time,
                     learn_time=learn_time,
                     loss_dict=loss_dict,
-                    learning_rate=self.alg.learning_rate,
-                    action_std=self.alg.get_policy().output_std,
-                    rnd_weight=self.alg.rnd.weight if self.cfg["algorithm"].get("rnd_cfg") else None,
+                    stats_dict=stats_dict,
                 )
 
                 # Save model
@@ -130,13 +143,17 @@ class OnPolicyRunner:
                     self.save(os.path.join(self.logger.log_dir, f"model_{it}.pt"))  # type: ignore
 
             # Save the final model after training
-            if self.logger.writer is not None:
+            if self.logger.writer is not None and self.current_learning_iteration is not None:
                 self.save(os.path.join(self.logger.log_dir, f"model_{self.current_learning_iteration}.pt"))  # type: ignore
 
         except BaseException:
             # Close the run as aborted, e.g., due to a KeyboardInterrupt or an exception
             self.logger.abort_logging_writer()
             raise
+        finally:
+            # Release captured CUDA graphs
+            if self.is_distributed and getattr(self.alg, "release_cuda_graphs", None) is not None:
+                self.alg.release_cuda_graphs()  # type: ignore
 
         # Close the run as finished
         self.logger.stop_logging_writer()
@@ -148,7 +165,7 @@ class OnPolicyRunner:
         saved_dict["infos"] = infos
         torch.save(saved_dict, path)
         # Upload model to external logging services
-        self.logger.save_model(path, self.current_learning_iteration)
+        self.logger.save_model(path, self.current_learning_iteration)  # type: ignore
 
     def load(
         self, path: str, load_cfg: dict | None = None, strict: bool = True, map_location: str | None = None
@@ -177,6 +194,7 @@ class OnPolicyRunner:
         """Export the model to a Torch JIT file."""
         jit_model = self.alg.get_policy().as_jit()
         jit_model.to("cpu")
+        jit_model.eval()
 
         if not os.path.exists(path):
             os.makedirs(path, exist_ok=True)
