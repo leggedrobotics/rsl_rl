@@ -184,15 +184,19 @@ class Logger:
             extras_string = ""
             episode_keys = dict.fromkeys(key for ep_info in self.ep_extras for key in ep_info)
             if episode_keys:
-                episode_means = []
+                episode_means = {}
+
                 for key in episode_keys:
                     values = [
                         torch.as_tensor(ep_info[key], dtype=torch.float, device=self.device).reshape(-1)
                         for ep_info in self.ep_extras
                         if key in ep_info
                     ]
-                    episode_means.append(torch.cat(values).mean())
-                for key, value in zip(episode_keys, torch.stack(episode_means).tolist()):
+                    samples = torch.cat(values)
+                    if samples.numel():
+                        episode_means[key] = samples.mean()
+                means = torch.stack(list(episode_means.values())).tolist() if episode_means else []
+                for key, value in zip(episode_means, means):
                     if "/" in key:
                         self.writer.add_scalar(key, value, it)  # type: ignore
                         extras_string += f"""{f"{key}:":>{pad}} {value:.4f}\n"""
