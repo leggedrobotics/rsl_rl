@@ -378,7 +378,7 @@ class PPO:
         if self.rnd:
             params = chain(params, self.rnd.parameters())
         # Average the gradients across all GPUs in bounded buckets
-        reduce_gradients_in_buckets(params, self.gpu_world_size, self.grad_reduce_bucket_mb)
+        reduce_gradients_in_buckets(dict.fromkeys(params), self.gpu_world_size, self.grad_reduce_bucket_mb)
 
     def _run_updates(self) -> dict[str, torch.Tensor]:
         """Run the optimization epochs and return the summed losses as device scalars."""
