@@ -10,6 +10,7 @@ from .neptune_log_writer import NeptuneLogWriter
 from .utils import (
     CudaGraphCallable,
     compile_model,
+    configure_optimizer_capture,
     find_nonfinite,
     get_param,
     raise_if_nonfinite,
@@ -30,6 +31,7 @@ __all__ = [
     "NeptuneLogWriter",
     "WandbLogWriter",
     "compile_model",
+    "configure_optimizer_capture",
     "find_nonfinite",
     "get_param",
     "raise_if_nonfinite",
