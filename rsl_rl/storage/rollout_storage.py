@@ -143,7 +143,7 @@ class RolloutStorage:
         self.observations = TensorDict(
             {
                 key: torch.zeros(num_transitions_per_env, *value.shape, dtype=value.dtype, device=device)
-                for key, value in obs.items()
+                for key, value in obs.items(include_nested=True, leaves_only=True)
             },
             batch_size=[num_transitions_per_env, num_envs],
             device=self.device,

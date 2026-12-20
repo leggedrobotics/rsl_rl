@@ -496,7 +496,7 @@ def split_and_pad_trajectories(
     # Extract the individual trajectories
     if isinstance(tensor, TensorDict):
         padded_trajectories = {}
-        for k, v in tensor.items():
+        for k, v in tensor.items(include_nested=True, leaves_only=True):
             # Split the tensor into trajectories
             trajectories = torch.split(v.transpose(1, 0).flatten(0, 1), trajectory_lengths_list)
             # Add at least one full length trajectory

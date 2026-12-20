@@ -14,6 +14,18 @@ from rsl_rl.utils import split_and_pad_trajectories, unpad_trajectories
 class TestSplitAndPad:
     """Tests for ``split_and_pad_trajectories``."""
 
+    def test_nested_observations_round_trip(self) -> None:
+        """Preserve nested observation groups when episodes end at different steps."""
+        positions = torch.arange(12).reshape(3, 2, 2).float()
+        observations = TensorDict({"policy": {"joints": positions}, "critic": positions + 1}, batch_size=[3, 2])
+        dones = torch.tensor([[True, False], [False, True], [False, False]])
+
+        padded, masks = split_and_pad_trajectories(observations, dones)
+        restored = unpad_trajectories(padded, masks)
+
+        torch.testing.assert_close(restored["policy", "joints"], positions)
+        torch.testing.assert_close(restored["critic"], positions + 1)
+
     def test_split_and_pad_tensor_simple(self) -> None:
         """Test basic functionality with a standard Tensor.
 
