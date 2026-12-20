@@ -32,6 +32,18 @@ def _make_storage_and_obs() -> tuple:
     return storage, obs
 
 
+def test_recurrent_batches_keep_nested_observations() -> None:
+    """Rollout allocation and padding must preserve nested tensor keys."""
+    joints = torch.arange(NUM_ENVS * OBS_DIM).reshape(NUM_ENVS, OBS_DIM).float()
+    obs = TensorDict({"policy": {"joints": joints}}, batch_size=[NUM_ENVS])
+    storage = RolloutStorage("rl", NUM_ENVS, NUM_STEPS, obs, [NUM_ACTIONS])
+    _fill_with_identifiable_data(storage, obs)
+    storage.dones[0, 0] = 1
+    batch = next(storage.recurrent_mini_batch_generator(1, num_epochs=1))
+    restored = unpad_trajectories(batch.observations, batch.masks)
+    torch.testing.assert_close(restored["policy", "joints"], joints.expand(NUM_STEPS, -1, -1))
+
+
 def _fill_with_identifiable_data(storage: RolloutStorage, obs: TensorDict) -> dict:
     """Fill storage with data where each transition has a unique identifier.
 
