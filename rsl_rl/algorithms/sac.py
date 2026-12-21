@@ -23,6 +23,7 @@ from rsl_rl.storage import ReplayBuffer
 from rsl_rl.utils import (
     CudaGraphCallable,
     compile_model,
+    configure_optimizer_capture,
     reduce_gradients_in_buckets,
     resolve_class,
     resolve_obs_groups,
@@ -255,7 +256,7 @@ class SAC:
             actions = self._act(obs, uniform=uniform)["actions"]
 
         # Record observations and actions before env.step()
-        self.transition.observations = obs
+        self.transition.observations = obs.clone()
         self.transition.actions = actions
         return actions
 
@@ -928,18 +929,7 @@ class SAC:
         """Configure optimizers and static update functions for CUDA graph capture."""
         # Configure capturable learning rates and optimizer step counters
         for optimizer in (self.actor_optimizer, self.critic_optimizer, self.alpha_optimizer):
-            for param_group in optimizer.param_groups:
-                if self.use_cuda_graph and "capturable" not in param_group:
-                    raise ValueError("CUDA graphs require a capturable optimizer such as Adam or AdamW.")
-                if "capturable" in param_group:
-                    param_group["capturable"] = self.use_cuda_graph
-                if self.use_cuda_graph:
-                    param_group["lr"] = torch.as_tensor(param_group["lr"], device=self.device)
-                else:
-                    param_group["lr"] = float(param_group["lr"])
-            for state in optimizer.state.values():
-                if "step" in state:
-                    state["step"] = state["step"].to(self.device if self.use_cuda_graph else "cpu")
+            configure_optimizer_capture(optimizer, use_cuda_graph=self.use_cuda_graph, device=self.device)
 
         # Discard graphs that reference the previous optimizer state
         self._update_graphs.clear()
