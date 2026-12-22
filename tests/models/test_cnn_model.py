@@ -17,6 +17,7 @@ import pytest
 from rsl_rl.models import CNNModel
 from rsl_rl.modules import ResidualMLP
 from rsl_rl.modules.cnn import _compute_output_dim, _compute_padding
+from rsl_rl.utils import split_and_pad_trajectories
 
 NUM_ENVS = 2
 OBS_DIM_1D = 6
@@ -66,6 +67,21 @@ def test_custom_network_forward_and_export() -> None:
     expected = model(obs).detach()
     exported = torch.jit.script(model.as_jit())
     torch.testing.assert_close(exported(obs["policy"], [obs["image"]]), expected)
+
+
+def test_padded_trajectories_match_per_step_outputs() -> None:
+    """A CNN model paired with a recurrent model evaluates padded trajectories like the individual rollout steps."""
+    model, _ = _make_cnn_model()
+    obs = TensorDict(
+        {
+            "policy": torch.randn(3, NUM_ENVS, OBS_DIM_1D),
+            "image": torch.randn(3, NUM_ENVS, IMG_CHANNELS, IMG_H, IMG_W),
+        },
+        batch_size=[3, NUM_ENVS],
+    )
+    padded_obs, masks = split_and_pad_trajectories(obs, torch.tensor([[0, 1], [1, 0], [0, 0]]))
+
+    torch.testing.assert_close(model(padded_obs, masks=masks), torch.stack([model(step_obs) for step_obs in obs]))
 
 
 class TestCNNLatentConcatenation:
