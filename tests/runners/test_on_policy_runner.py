@@ -405,6 +405,13 @@ def test_jit_export_uses_evaluation_mode(tmp_path: pathlib.Path) -> None:
     assert not torch.jit.load(str(tmp_path / "policy.pt")).training
 
 
+def test_onnx_export_writes_a_single_file(tmp_path: pathlib.Path) -> None:
+    """The exported ONNX file contains the weights and can be deployed on its own."""
+    runner = _build_runner()
+    runner.export_policy_to_onnx(str(tmp_path))
+    assert [file.name for file in tmp_path.iterdir()] == ["policy.onnx"]
+
+
 def test_tensor_episode_length_limits() -> None:
     """Floating per-environment limits preserve the environment's integer buffer dtype and bounds."""
     runner = _build_runner()
