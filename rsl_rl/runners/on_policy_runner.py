@@ -220,6 +220,7 @@ class OnPolicyRunner:
             onnx_model.get_dummy_inputs(),  # type: ignore
             save_path,
             export_params=True,
+            external_data=False,
             opset_version=18,
             verbose=verbose,
             input_names=onnx_model.input_names,  # type: ignore
