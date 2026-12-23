@@ -34,6 +34,7 @@ Please keep the lists sorted alphabetically.
 * Eric Vollenweider
 * Fabian Jenelten
 * Jichuan Hu
+* Keivalya Pandya
 * Kohei Sendai
 * Lorenzo Terenzi
 * Louis Le Lay

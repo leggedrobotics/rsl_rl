@@ -623,6 +623,9 @@ class TestCudaGraph:
             (eager_losses, eager_stats), (graph_losses, graph_stats) = results
             assert graph_losses == pytest.approx(eager_losses, rel=1e-4, abs=1e-6)
             assert graph_stats["Optimizer/learning_rate"] == pytest.approx(eager_stats["Optimizer/learning_rate"])
+            assert graph_stats["Model/mean_policy_std"] == pytest.approx(
+                eager_stats["Model/mean_policy_std"], rel=1e-4, abs=1e-6
+            )
         assert graph._update_graph is not None and graph._update_graph.graph is not None
         for eager_param, graph_param in zip(eager.actor.parameters(), graph.actor.parameters()):
             torch.testing.assert_close(graph_param, eager_param, rtol=1e-4, atol=1e-5)
