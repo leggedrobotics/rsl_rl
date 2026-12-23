@@ -219,9 +219,9 @@ class PPO:
         if self.use_cuda_graph:
             if self._update_graph is None:
                 self._update_graph = CudaGraphCallable(self._run_updates, self.device)
-            totals = self._update_graph()
+            metrics = self._update_graph()
         else:
-            totals = self._run_updates()
+            metrics = self._run_updates()
 
         # Update the normalizers
         obs = self.storage.observations.flatten(0, 1)
@@ -231,19 +231,19 @@ class PPO:
             self.rnd.update_normalization(obs)  # type: ignore
 
         # Synchronize with the device once for all losses and statistics
-        metrics = {**totals, **self._get_device_stats()}
         metrics = dict(zip(metrics, torch.stack([value.float() for value in metrics.values()]).tolist()))
         if self.use_cuda_graph:
-            self.learning_rate = metrics["Optimizer/learning_rate"]
+            self.learning_rate = metrics.pop("Optimizer/learning_rate")
+        mean_policy_std = metrics.pop("Model/mean_policy_std")
 
         # Divide the losses by the number of updates
         num_updates = self.num_learning_epochs * self.num_mini_batches
-        loss_dict = {key: metrics[key] / num_updates for key in totals}
+        loss_dict = {key: value / num_updates for key, value in metrics.items()}
 
         # Construct the stats dictionary
         stats_dict = {
             "Optimizer/learning_rate": self.learning_rate,
-            "Model/mean_policy_std": metrics["Model/mean_policy_std"],
+            "Model/mean_policy_std": mean_policy_std,
         }
         if self.rnd:
             stats_dict["Rnd/rnd_weight"] = self.rnd.weight
@@ -381,7 +381,7 @@ class PPO:
         reduce_gradients_in_buckets(params, self.gpu_world_size, self.grad_reduce_bucket_mb)
 
     def _run_updates(self) -> dict[str, torch.Tensor]:
-        """Run the optimization epochs and return the summed losses as device scalars."""
+        """Run the optimization epochs and return the summed losses and diagnostic statistics as device scalars."""
         totals = {key: torch.zeros((), device=self.device) for key in ("value", "surrogate", "entropy")}
         # RND loss
         if self.rnd:
@@ -499,7 +499,7 @@ class PPO:
             if self.symmetry:
                 totals["symmetry"] += symmetry_loss.detach()
 
-        return totals
+        return {**totals, **self._get_device_stats()}
 
     def _adapt_learning_rate(self, kl_mean: torch.Tensor) -> None:
         """Apply the adaptive learning rate schedule using the mean KL divergence."""
