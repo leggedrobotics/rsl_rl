@@ -252,6 +252,7 @@ class Distillation:
             self.teacher_loaded = True
         if load_cfg.get("optimizer"):
             self.optimizer.load_state_dict(loaded_dict["optimizer_state_dict"])
+            self.learning_rate = float(self.optimizer.param_groups[0]["lr"])
         return load_cfg.get("iteration", False)
 
     def get_policy(self) -> MLPModel:

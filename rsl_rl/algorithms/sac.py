@@ -433,6 +433,11 @@ class SAC:
         if load_cfg.get("optimizer"):
             for name in ("actor", "critic", "alpha"):
                 getattr(self, f"{name}_optimizer").load_state_dict(loaded_dict[f"{name}_optimizer_state_dict"])
+            if self.learning_rate_schedule == "constant":
+                self._base_learning_rates = tuple(
+                    float(optimizer.param_groups[0]["lr"])
+                    for optimizer in (self.actor_optimizer, self.critic_optimizer, self.alpha_optimizer)
+                )
 
         # Restore the update counters
         if load_cfg.get("iteration"):
