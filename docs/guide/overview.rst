@@ -59,6 +59,15 @@ Models
    recurrent network can be either a Long Short-Term Memory (LSTM) or a Gated Recurrent Unit (GRU). Its output is passed
    through the MLP to produce the final output.
 
+:class:`~rsl_rl.models.gated_deltanet_model.GatedDeltaNetModel`
+   A recurrent extension of the :class:`~rsl_rl.models.mlp_model.MLPModel` for partially observable settings that
+   replaces the GRU/LSTM memory with the gated delta rule of Gated Delta Networks. Each head keeps a matrix-valued
+   memory with a data-dependent gated forget factor and delta-rule write, implemented in pure PyTorch without custom
+   kernels. It uses the same hidden-state, reset, and export interfaces as the :class:`~rsl_rl.models.rnn_model.RNNModel`,
+   so it can be selected through the model configuration without changes to the algorithm. A runnable partially
+   observable example is provided in ``examples/gated_deltanet_latency_cue.py``. For more details, please check
+   `this paper <https://arxiv.org/abs/2412.06464>`__.
+
 :class:`~rsl_rl.models.cnn_model.CNNModel`
    A model for mixed 1D + 2D observations. It combines an MLP pathway for 1D observations with one or more CNN encoders
    for 2D observations. Each 2D observation group is encoded with a separate CNN encoder that can be configured

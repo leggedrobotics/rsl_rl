@@ -635,6 +635,7 @@ Different algorithms use models for different purposes. For example, :class:`~rs
 and a critic, while :class:`~rsl_rl.algorithms.distillation.Distillation` uses a student and a teacher. Even though
 their function may differ, algorithms can generally use the same underlying model classes. Available models include
 :class:`~rsl_rl.models.mlp_model.MLPModel`, :class:`~rsl_rl.models.rnn_model.RNNModel`,
+:class:`~rsl_rl.models.gated_deltanet_model.GatedDeltaNetModel`,
 :class:`~rsl_rl.models.cnn_model.CNNModel`, :class:`~rsl_rl.models.mlp_model.QMLPModel`,
 :class:`~rsl_rl.models.cnn_model.QCNNModel`, :class:`~rsl_rl.models.mlp_model_equivariant.EquivariantMLPModel`,
 and :class:`~rsl_rl.models.supermimic_actor.SuperMimicActor`.
@@ -748,6 +749,46 @@ the same configuration keys, with the addition of the following keys:
      - int
      - ``1``
      - Number of RNN layers.
+
+GatedDeltaNetModel
+^^^^^^^^^^^^^^^^^^
+
+The :class:`~rsl_rl.models.gated_deltanet_model.GatedDeltaNetModel` inherits from the
+:class:`~rsl_rl.models.mlp_model.MLPModel` and shares the same configuration keys, with the addition of the following
+keys:
+
+.. list-table::
+   :header-rows: 1
+   :class: no-wrap-type-column
+
+   * - Key
+     - Type
+     - Default
+     - Description
+   * - ``class_name``
+     - str
+     - required
+     - Model class name. Valid values: ``"GatedDeltaNetModel"``.
+   * - ...
+     - ...
+     - ...
+     - ...
+   * - ``gdn_hidden_dim``
+     - int
+     - ``256``
+     - Output dimension of the recurrent module, equal to its total value width.
+   * - ``gdn_num_layers``
+     - int
+     - ``1``
+     - Number of stacked Gated DeltaNet layers.
+   * - ``gdn_num_heads``
+     - int
+     - ``4``
+     - Number of memory heads per layer. Must divide ``gdn_hidden_dim``.
+   * - ``gdn_head_k_dim``
+     - int | None
+     - ``None``
+     - Key/query dimension per head. Defaults to ``gdn_hidden_dim // gdn_num_heads``.
 
 CNNModel
 ^^^^^^^^
