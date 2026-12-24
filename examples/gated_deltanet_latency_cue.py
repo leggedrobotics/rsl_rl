@@ -32,8 +32,8 @@ Export verification (``--export``): the ONNX file is always written; its in-memo
 the inference policy, and when ``onnxruntime`` is installed the serialized ONNX file is additionally read back
 through ONNX Runtime and compared over multiple steps including a mid-rollout reset. The JIT file is exported
 and read back only when ``torch.jit.script`` is available (removed in torch 2.16). Each backend reports file
-write, wrapper check, and serialized-file readback separately as verified or skipped with an explicit reason;
-comparison failures raise instead of being reported as skips. ``export_verified`` is true only when at least
+write and serialized-file readback separately. Only ONNX reports a separate in-memory wrapper check.
+Comparison failures raise instead of being reported as skips. ``export_verified`` is true only when at least
 one serialized-file readback actually passed, so artifacts that were merely written are never claimed as
 verified.
 
@@ -65,7 +65,7 @@ Run the memory control with the state-zeroing intervention:
 from __future__ import annotations
 
 import argparse
-import importlib
+import importlib.util
 import json
 import os
 import tempfile
@@ -74,6 +74,7 @@ import torch
 from tensordict import TensorDict
 
 from rsl_rl.env import VecEnv
+from rsl_rl.models import MLPModel
 from rsl_rl.modules import GatedDeltaNet
 from rsl_rl.runners import OnPolicyRunner
 
@@ -368,7 +369,7 @@ def evaluate_memory_control(
 def export_and_verify(runner: OnPolicyRunner, export_dir: str) -> dict[str, object]:
     """Export the policy and report per-backend verification status without overstating what ran.
 
-    Each backend records file write, in-memory wrapper comparison, and serialized-file readback separately.
+    Both backends report file writes and readbacks. ONNX also reports the in-memory wrapper comparison.
     A file readback is ``verified`` only when the saved file is loaded and compared against the inference
     policy over multiple steps (including a mid-rollout reset) within tolerance; a comparison mismatch raises
     ``AssertionError`` and is never reported as a skip. A missing ``torch.jit.script`` (removed in torch 2.16)
@@ -381,18 +382,19 @@ def export_and_verify(runner: OnPolicyRunner, export_dir: str) -> dict[str, obje
     """
     os.makedirs(export_dir, exist_ok=True)
     model = runner.alg.actor
+    if not isinstance(model, MLPModel):
+        raise TypeError("Expected an MLP, GRU or Gated DeltaNet actor")
     policy = runner.get_inference_policy(device="cpu")
     num_steps, reset_step = 8, 4
-    try:
-        ort = importlib.import_module("onnxruntime")
-    except ImportError:
-        ort = None
+    ort = importlib.import_module("onnxruntime") if importlib.util.find_spec("onnxruntime") is not None else None
 
     runner.export_policy_to_onnx(export_dir)
     onnx_status: dict[str, object] = {"file_written": os.path.join(export_dir, "policy.onnx")}
     onnx_wrapper = model.as_onnx().eval()
     dummy = onnx_wrapper.get_dummy_inputs()  # type: ignore
-    input_names: list[str] = onnx_wrapper.input_names  # type: ignore
+    input_names: list[str]
+    output_names: list[str]
+    input_names, output_names = onnx_wrapper.input_names, onnx_wrapper.output_names  # type: ignore
     session = None
     if ort is not None:
         opts = ort.SessionOptions()
@@ -402,21 +404,39 @@ def export_and_verify(runner: OnPolicyRunner, export_dir: str) -> dict[str, obje
     env = LatencyCueEnv(num_envs=1, seed=123)
     policy.reset()
     obs = env.get_observations()
-    feeds = [d.clone() for d in dummy]
+    feeds = list(dummy)
+    ort_states = [d.numpy().copy() for d in dummy[1:]]
     with torch.no_grad():
         for step in range(num_steps):
             if step == reset_step:
                 policy.reset()
-                feeds = [d.clone() for d in dummy]
+                feeds = list(dummy)
+                ort_states = [d.numpy().copy() for d in dummy[1:]]
             feeds[0] = torch.cat([obs[g] for g in model.obs_groups], dim=-1)
             expected = policy(obs)
             wrapper_out = onnx_wrapper(*feeds)
             wrapper_out = wrapper_out if isinstance(wrapper_out, tuple) else (wrapper_out,)
-            torch.testing.assert_close(wrapper_out[0], expected, atol=1e-5, rtol=1e-5)
+            state = model.get_hidden_state()
+            if isinstance(state, tuple):
+                raise TypeError("Expected a single recurrent state tensor")
+            references = (expected,) if state is None else (expected, state)
+            torch.testing.assert_close(wrapper_out, references, atol=1e-5, rtol=1e-5)
             max_action_diff = max(max_action_diff, (wrapper_out[0] - expected).abs().max().item())
             if session is not None:
-                ort_out = session.run(None, dict(zip(input_names, [f.numpy() for f in feeds])))
-                for j, (actual, reference) in enumerate(zip(ort_out, wrapper_out)):
+                if step == 0:
+                    for ports, names, tensors in (
+                        (session.get_inputs(), input_names, dummy),
+                        (session.get_outputs(), output_names, references),
+                    ):
+                        signature = [(port.name, port.type, port.shape) for port in ports]
+                        required = [
+                            (name, "tensor(float)", list(t.shape)) for name, t in zip(names, tensors, strict=True)
+                        ]
+                        if signature != required:
+                            raise ValueError(f"ONNX signature {signature} does not match {required}")
+                inputs = dict(zip(input_names, [feeds[0].numpy(), *ort_states], strict=True))
+                ort_out = session.run(None, inputs)
+                for j, (actual, reference) in enumerate(zip(ort_out, references, strict=True)):
                     actual_t = torch.from_numpy(actual)
                     torch.testing.assert_close(actual_t, reference, atol=1e-5, rtol=1e-5)
                     diff = (actual_t - reference).abs().max().item()
@@ -424,16 +444,18 @@ def export_and_verify(runner: OnPolicyRunner, export_dir: str) -> dict[str, obje
                         max_action_diff = max(max_action_diff, diff)
                     else:
                         max_state_diff = max(max_state_diff, diff)
-            feeds = [feeds[0]] + [o.clone() for o in wrapper_out[1:]]
+                ort_states = ort_out[1:]
+            feeds = [feeds[0], *wrapper_out[1:]]
             obs, _, _, _ = env.step(expected)
     onnx_status["wrapper_checked"] = True
     onnx_status["max_action_diff"] = max_action_diff
-    onnx_status["max_state_diff"] = max_state_diff
+    onnx_status["max_state_diff"] = max_state_diff if session is not None and len(dummy) > 1 else None
     if session is not None:
+        state_diff = f"{max_state_diff:.2e}" if len(dummy) > 1 else "n/a"
         onnx_status["file_readback"] = "verified"
         print(
             f"ONNX: file written; wrapper checked; ONNX Runtime file readback verified "
-            f"(max action diff {max_action_diff:.2e}, state diff {max_state_diff:.2e}).",
+            f"(max action diff {max_action_diff:.2e}, state diff {state_diff}).",
             flush=True,
         )
     else:
@@ -446,11 +468,15 @@ def export_and_verify(runner: OnPolicyRunner, export_dir: str) -> dict[str, obje
         runner.export_policy_to_jit(export_dir)
         jit_status = {"file_written": os.path.join(export_dir, "policy.pt")}
         jit_model = torch.jit.load(str(jit_status["file_written"]))
+        schema = jit_model.forward.schema
+        args = [(arg.name, str(arg.type)) for arg in schema.arguments[1:]]
+        if args != [("x", "Tensor")] or [str(ret.type) for ret in schema.returns] != ["Tensor"]:
+            raise ValueError(f"Unexpected JIT signature {schema}")
         jit_model.reset()  # type: ignore
         env = LatencyCueEnv(num_envs=1, seed=123)
         policy.reset()
         obs = env.get_observations()
-        jit_max_diff = 0.0
+        jit_max_diff = jit_state_diff = 0.0
         with torch.no_grad():
             for step in range(num_steps):
                 if step == reset_step:
@@ -459,10 +485,16 @@ def export_and_verify(runner: OnPolicyRunner, export_dir: str) -> dict[str, obje
                 expected = policy(obs)
                 out = jit_model(obs["policy"])
                 torch.testing.assert_close(out, expected, atol=1e-5, rtol=1e-5)
+                state = model.get_hidden_state()
+                if state is not None:
+                    actual_state = jit_model.hidden_state
+                    torch.testing.assert_close(actual_state, state, atol=1e-5, rtol=1e-5)
+                    jit_state_diff = max(jit_state_diff, (actual_state - state).abs().max().item())
                 jit_max_diff = max(jit_max_diff, (out - expected).abs().max().item())
                 obs, _, _, _ = env.step(expected)
         jit_status["file_readback"] = "verified"
         jit_status["max_action_diff"] = jit_max_diff
+        jit_status["max_state_diff"] = jit_state_diff if len(dummy) > 1 else None
         print(f"JIT: file written; file readback verified (max action diff {jit_max_diff:.2e}).", flush=True)
     else:
         jit_status = {

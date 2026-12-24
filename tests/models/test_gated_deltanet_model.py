@@ -465,3 +465,51 @@ class TestExampleExportVerification:
         monkeypatch.setattr(runner, "get_inference_policy", lambda device=None: corrupted)
         with pytest.raises(AssertionError):
             example.export_and_verify(runner, str(tmp_path))
+
+    @pytest.mark.parametrize("fault", ["missing", "extra", "renamed", "shape", "value"])
+    def test_invalid_onnx_readback(self, fault: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Reject invalid signatures and incorrect state values in otherwise valid ONNX graphs."""
+        if importlib.util.find_spec("onnxruntime") is None:
+            pytest.skip("onnxruntime is not installed")
+        runner = self._build_runner()
+        export = runner.export_policy_to_onnx
+
+        def corrupt(folder: str) -> None:
+            export(folder)
+            path = tmp_path / "policy.onnx"
+            model = onnx.load(path)
+            graph = model.graph
+            if fault == "missing":
+                del graph.output[-1]
+            elif fault == "extra":
+                graph.output.append(graph.input[-1])
+            elif fault == "shape":
+                graph.input[-1].type.tensor_type.shape.dim[0].dim_param = "layers"
+            else:
+                for node in graph.node:
+                    for field in (node.input, node.output):
+                        for i, name in enumerate(field):
+                            if name == "s_out":
+                                field[i] = "original"
+                if fault == "value":
+                    graph.node.append(onnx.helper.make_node("Neg", ["original"], ["s_out"]))
+                else:
+                    graph.output[-1].name = "original"
+            onnx.checker.check_model(model)
+            onnx.save(model, path)
+
+        monkeypatch.setattr(runner, "export_policy_to_onnx", corrupt)
+        with pytest.raises(
+            AssertionError if fault == "value" else ValueError, match=None if fault == "value" else "signature"
+        ):
+            example.export_and_verify(runner, str(tmp_path))
+
+    @pytest.mark.parametrize("error", ["import missing_ort_dependency", "raise ImportError('native')"])
+    def test_broken_runtime_raises(self, error: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Propagate initialization errors from a discoverable runtime."""
+        runner = self._build_runner()
+        monkeypatch.syspath_prepend(str(tmp_path))
+        monkeypatch.delitem(sys.modules, "onnxruntime", raising=False)
+        (tmp_path / "onnxruntime.py").write_text(error)
+        with pytest.raises(ImportError, match=r"missing_ort_dependency|native"):
+            example.export_and_verify(runner, str(tmp_path))
