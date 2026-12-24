@@ -261,6 +261,22 @@ class TestResetAndDetach:
         module.detach_hidden_state(dones)
         torch.testing.assert_close(module.hidden_state, state_before)
 
+    def test_zeroing_state_removes_opposite_cue_information(self) -> None:
+        """Opposite early cues must reach identical decision observations only through retained state."""
+        module = _make_module()
+        cues = torch.zeros(2, INPUT_SIZE, dtype=torch.float64)
+        cues[0, 0], cues[1, 0] = 1.0, -1.0
+        decision = torch.zeros(2, INPUT_SIZE, dtype=torch.float64)
+        module.reset()
+        module(cues)
+        retained = module(decision)[0]
+        assert not torch.allclose(retained[0], retained[1], atol=1e-8)
+        module.reset()
+        module(cues)
+        module.reset()
+        zeroed = module(decision)[0]
+        torch.testing.assert_close(zeroed[0], zeroed[1])
+
     def test_truncated_rollout_has_finite_gradients(self) -> None:
         """A rollout with resets and per-step detachment must produce finite gradients."""
         module = _make_module(num_layers=2, dtype=torch.float32)
@@ -315,11 +331,14 @@ class TestNumericsAndConfig:
         assert torch.isfinite(module.hidden_state).all()
 
     def test_invalid_config_raises(self) -> None:
-        """Invalid head configurations must raise ValueError."""
+        """Invalid head and hidden-dim configurations must raise ValueError."""
         with pytest.raises(ValueError, match="divide"):
             GatedDeltaNet(INPUT_SIZE, hidden_dim=15, num_heads=4)
         with pytest.raises(ValueError, match="positive"):
             GatedDeltaNet(INPUT_SIZE, hidden_dim=16, num_heads=4, head_k_dim=0)
+        for hidden_dim in (0, -4, 2):
+            with pytest.raises(ValueError):
+                GatedDeltaNet(INPUT_SIZE, hidden_dim=hidden_dim, num_heads=4)
 
     def test_state_dict_roundtrip(self) -> None:
         """A state-dict roundtrip must reproduce outputs and memory exactly."""

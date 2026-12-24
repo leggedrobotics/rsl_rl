@@ -16,18 +16,34 @@ from rsl_rl.utils import unpad_trajectories
 class GatedDeltaNet(nn.Module):
     r"""Gated DeltaNet recurrent module.
 
-    Implements the gated delta rule of Yang et al., "Gated Delta Networks: Improving Mamba2 with Delta Rule"
-    (arXiv:2412.06464) in pure PyTorch. Each head maintains a matrix-valued memory
-    :math:`S_t \in \mathbb{R}^{d_k \times d_v}` updated by
+    A pure-PyTorch variant based on the gated delta rule of Yang et al., "Gated Delta Networks: Improving Mamba2
+    with Delta Rule" (arXiv:2412.06464); it is not a reproduction of the paper's full architecture or training
+    recipe. Each head maintains a matrix-valued memory :math:`S_t \in \mathbb{R}^{d_k \times d_v}` updated by
 
     .. math::
         S_t = \alpha_t (I - \beta_t k_t k_t^T) S_{t-1} + \beta_t k_t v_t^T, \qquad o_t = S_t^T q_t
 
     where :math:`\alpha_t \in (0, 1)` is a data-dependent gated forget factor (Mamba2-style discretization),
-    :math:`\beta_t \in (0, 1)` is a data-dependent delta-rule write strength, and :math:`k_t` is L2-normalized.
-    The readout is RMS-normalized per head, multiplied with a SiLU output gate, and projected back to the hidden
-    dimension. With :math:`\|k_t\| = 1` and :math:`\beta_t \le 1`, the update is contractive, which keeps the
-    memory bounded without custom kernels.
+    :math:`\beta_t \in (0, 1)` is a data-dependent delta-rule write strength, and :math:`k_t` is L2-normalized
+    with the norm floored at 1e-6, so :math:`\|k_t\| \le 1`. The readout is RMS-normalized per head, multiplied
+    with a SiLU output gate, and projected back to the hidden dimension.
+
+    Stability properties, distinguished carefully:
+
+    - The linear part of the update, :math:`\alpha_t (I - \beta_t k_t k_t^T)`, has eigenvalue
+      :math:`\alpha_t (1 - \beta_t \|k_t\|^2)` along :math:`k_t` and :math:`\alpha_t` in the orthogonal
+      directions, all of magnitude at most :math:`\alpha_t < 1`. It is therefore a contraction, and two
+      memories driven by identical input sequences have differences that shrink by a factor of at most
+      :math:`\alpha_t` per step.
+    - This per-step contraction does not imply bounded memory for arbitrary inputs. With unbounded values
+      :math:`v_t` the memory can grow without bound; e.g. the scalar case :math:`k = 1`,
+      :math:`\alpha = \beta = 0.5`, :math:`v_t = t` gives :math:`S_t = 0.25 S_{t-1} + 0.5 t`, which grows
+      linearly.
+    - A uniform bound requires the additional assumptions :math:`\|v_t\| \le V` and
+      :math:`\alpha_t \le \rho < 1` for all steps, under which
+      :math:`\|S_t\|_F \le \rho^t \|S_0\|_F + V / (1 - \rho)`.
+
+    These statements are in exact arithmetic; floating-point rounding is not covered by them.
 
     The module exposes the same interface as :class:`~rsl_rl.modules.RNN`: internal hidden-state storage for
     rollout inference, explicit hidden states and trajectory masks for batched policy updates, per-environment
@@ -36,9 +52,18 @@ class GatedDeltaNet(nn.Module):
     The hidden state is a single tensor of shape ``[num_layers, num_envs, state_dim]`` with
     ``state_dim = num_heads * head_k_dim * head_v_dim``, matching the GRU convention expected by
     :class:`~rsl_rl.storage.RolloutStorage`. Internally it is reshaped to
-    ``[num_layers, num_envs, num_heads, head_k_dim, head_v_dim]``. States are initialized to zeros. The recurrence
-    computes in the dtype of the projections (e.g. bfloat16 under autocast) while the stored state is kept in the
-    module parameter dtype.
+    ``[num_layers, num_envs, num_heads, head_k_dim, head_v_dim]``. States are initialized to zeros. The hidden
+    state is a plain attribute: call :meth:`reset` before moving the module to another device or dtype (e.g.
+    ``.double()``), otherwise an existing state keeps its old device and dtype.
+
+    Precision: under mixed precision (e.g. CPU bfloat16 autocast with float32 weights) the projections run in
+    bfloat16 while ``A_log`` and ``dt_bias`` remain float32, so the decay factor and the memory update are
+    promoted to float32. The recurrence is mixed precision, not uniformly bfloat16, and the stored state is
+    kept in the module parameter dtype.
+
+    Overhead: the recurrence is a sequential per-step Python scan without chunked or fused kernels, so training
+    throughput is lower than the fused GRU/LSTM path, and the per-environment memory holds
+    ``num_heads * head_k_dim * head_v_dim`` floats per layer, more than a GRU hidden vector.
     """
 
     def __init__(
@@ -55,12 +80,16 @@ class GatedDeltaNet(nn.Module):
             input_size: Dimension of the input features.
             hidden_dim: Output dimension of each layer, equal to the total value width ``num_heads * head_v_dim``.
             num_layers: Number of stacked layers. Layers after the first use residual connections.
-            num_heads: Number of independent memory heads per layer. Must divide ``hidden_dim``.
+            num_heads: Number of independent memory heads per layer. Must divide ``hidden_dim``, which must be
+                at least ``num_heads``.
             head_k_dim: Key/query dimension per head. Defaults to ``head_v_dim = hidden_dim // num_heads``.
         """
         super().__init__()
-        if num_layers < 1 or num_heads < 1 or hidden_dim % num_heads != 0:
-            raise ValueError("num_layers and num_heads must be positive and num_heads must divide hidden_dim.")
+        if num_layers < 1 or num_heads < 1 or hidden_dim < num_heads or hidden_dim % num_heads != 0:
+            raise ValueError(
+                "num_layers and num_heads must be positive, num_heads must divide hidden_dim, "
+                "and hidden_dim must be at least num_heads."
+            )
         head_v_dim = hidden_dim // num_heads
         head_k_dim = head_k_dim if head_k_dim is not None else head_v_dim
         if head_k_dim < 1:

@@ -790,6 +790,18 @@ keys:
      - ``None``
      - Key/query dimension per head. Defaults to ``gdn_hidden_dim // gdn_num_heads``.
 
+Notes:
+
+- ``gdn_hidden_dim`` must be at least ``gdn_num_heads`` and divisible by it.
+- Like ``RNNModel``, batched policy updates require ``num_steps_per_env >= 2``; single-step rollouts are not
+  supported by the shared recurrent storage semantics.
+- The recurrence is a sequential per-step scan without chunked or fused kernels, so training throughput is lower
+  than the GRU/LSTM path, and the per-environment hidden state holds ``gdn_num_heads * head_k_dim * head_v_dim``
+  floats per layer. Memory boundedness holds under bounded inputs and a forget factor bounded away from one; see
+  :class:`~rsl_rl.modules.gated_deltanet.GatedDeltaNet` for the precise statements.
+- JIT export relies on ``torch.jit.script``, which is removed in torch 2.16; ONNX and ``torch.export`` paths are
+  unaffected. Call the model's ``reset`` before moving it to another device or dtype.
+
 CNNModel
 ^^^^^^^^
 

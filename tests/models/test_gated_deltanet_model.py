@@ -26,6 +26,10 @@ OBS_DIM = 8
 NUM_ACTIONS = 4
 NUM_STEPS = 8
 
+requires_jit_script = pytest.mark.skipif(
+    not hasattr(torch.jit, "script"), reason="torch.jit.script is unavailable (removed in torch 2.16)"
+)
+
 
 def _make_gdn_model(**kwargs: object) -> tuple[GatedDeltaNetModel, TensorDict]:
     """Create a GatedDeltaNetModel and matching observations."""
@@ -43,8 +47,8 @@ def _make_gdn_model(**kwargs: object) -> tuple[GatedDeltaNetModel, TensorDict]:
     return model, obs
 
 
-def test_custom_network_forward_and_export() -> None:
-    """A custom network consumes recurrent features, propagates gradients, and supports deterministic export."""
+def test_custom_network_forward() -> None:
+    """A custom network consumes recurrent features and propagates gradients."""
     model, obs = _make_gdn_model(network_cfg={"class_name": "ResidualMLP", "hidden_dim": 8, "num_blocks": 1})
     assert isinstance(model.mlp, ResidualMLP)
     outputs = model(obs)
@@ -52,6 +56,11 @@ def test_custom_network_forward_and_export() -> None:
     outputs.square().mean().backward()
     assert any(parameter.grad is not None and parameter.grad.abs().sum() > 0 for parameter in model.gdn.parameters())
 
+
+@requires_jit_script
+def test_custom_network_jit_export() -> None:
+    """A custom-network model supports deterministic JIT export matching the original."""
+    model, obs = _make_gdn_model(network_cfg={"class_name": "ResidualMLP", "hidden_dim": 8, "num_blocks": 1})
     model.eval()
     model.reset()
     expected = model(obs[:1]).detach()
@@ -139,8 +148,9 @@ class TestSequentialConsistency:
         torch.testing.assert_close(output_fresh, output_after_reset)
 
 
+@requires_jit_script
 class TestGatedDeltaNetModelJITExport:
-    """Tests for JIT export fidelity of Gated DeltaNet models."""
+    """Tests for JIT export fidelity of Gated DeltaNet models (require torch.jit.script)."""
 
     def test_jit_export_model(self) -> None:
         """JIT export should produce deterministic outputs matching the original."""
@@ -255,6 +265,17 @@ class TestGatedDeltaNetModelONNXExport:
             expected = model(obs, stochastic_output=False).detach()
             out, state = onnx_model(obs_concat, state)
             torch.testing.assert_close(out, expected)
+
+    def test_onnx_dummy_inputs_match_parameter_dtype(self) -> None:
+        """Dummy inputs must follow the parameter dtype so float64 models without normalization export."""
+        model, _ = _make_gdn_model(obs_normalization=False)
+        model.double().eval()
+        onnx_model = model.as_onnx().eval()
+        obs, s_in = onnx_model.get_dummy_inputs()
+        assert obs.dtype == torch.float64
+        assert s_in.dtype == torch.float64
+        out, s_out = onnx_model(obs, s_in)
+        assert torch.isfinite(out).all() and torch.isfinite(s_out).all()
 
 
 class TestPPOIntegration:

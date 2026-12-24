@@ -3,11 +3,30 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Partially observable latency-cue control example for the Gated DeltaNet model.
+"""Partially observable control examples for the Gated DeltaNet model.
 
-A point mass must move to and hold a goal position that is only revealed by a brief cue after a random delay.
-After the cue ends, the goal is occluded, so the policy must remember it to collect reward. This synthetic task
-isolates recurrent memory and is not a substitute for robot training benchmarks.
+Two synthetic tasks are provided. Neither is a substitute for robot training benchmarks.
+
+1. Latency-cue control (``--compare``): a point mass must move to and hold a goal position that is only revealed
+   by a brief cue after a random delay. This task demonstrates partial-observation control and PPO integration;
+   it does **not** isolate recurrent memory. Position feedback can carry the cue: a hand-crafted memoryless
+   policy (``--memoryless-baseline``) aligns the position to a fine grid while the cue is visible and then reads
+   the grid to recover the goal, solving the task without any hidden state. The counterexample is reported
+   separately and does not participate in the learning-algorithm comparison.
+
+2. Memory control (``--memory-control``): opposite early cues (``+1`` / ``-1``) are shown for two steps, followed
+   by a delay and a decision phase whose observations are identical for both contexts. Actions never influence
+   the environment state or later observations, so neither previous actions nor the environment state provide a
+   bypass. A policy without internal state cannot distinguish the contexts at decision time. The comparison
+   trains MLP, GRU, and Gated DeltaNet at an equal interaction budget and additionally evaluates the trained
+   recurrent policies with the hidden state zeroed before every step, a causal intervention on memory use.
+   An untrained structural probe checks that the module can carry opposite-cue information to identical
+   decision-time observations. Structural capacity, policy learning, and causal attribution are reported
+   separately; no real-robot benefit is claimed.
+
+Overhead: the Gated DeltaNet recurrence is a sequential per-step Python scan without chunked or fused kernels.
+On CPU in these examples its training throughput is several times lower than the GRU path, and its per-env
+hidden state is larger (``num_heads * head_k_dim * head_v_dim`` floats per layer).
 
 Run a single model:
 
@@ -20,6 +39,18 @@ Compare MLP, GRU, and Gated DeltaNet at an equal interaction budget with paired 
 .. code-block:: bash
 
     python examples/gated_deltanet_latency_cue.py --compare --seeds 0 1 2 --iterations 80
+
+Report the memoryless counterexample on the latency-cue task:
+
+.. code-block:: bash
+
+    python examples/gated_deltanet_latency_cue.py --memoryless-baseline --seeds 0 1 2
+
+Run the memory control with the state-zeroing intervention:
+
+.. code-block:: bash
+
+    python examples/gated_deltanet_latency_cue.py --memory-control --seeds 0 1 2 --iterations 80
 """
 
 from __future__ import annotations
@@ -33,6 +64,7 @@ import torch
 from tensordict import TensorDict
 
 from rsl_rl.env import VecEnv
+from rsl_rl.modules import GatedDeltaNet
 from rsl_rl.runners import OnPolicyRunner
 
 
@@ -43,6 +75,9 @@ class LatencyCueEnv(VecEnv):
     the cue is visible and is zero otherwise. A ``privileged`` group exposes ``[position, goal]`` for optional
     asymmetric setups. Actions are velocity commands clipped to ``[-1, 1]``. The reward is the negative distance
     to the goal minus a small action penalty. Episodes end after a fixed horizon and are treated as timeouts.
+
+    The task does not require internal memory: because actions integrate into the observable position, a
+    memoryless policy can encode the cue in the position itself (see ``memoryless_baseline_returns``).
     """
 
     def __init__(self, num_envs: int = 16, seed: int = 0, device: str = "cpu", episode_length: int = 64) -> None:
@@ -91,6 +126,123 @@ class LatencyCueEnv(VecEnv):
         self._goal[idx] = signs.to(self.device)
         self._cue_delay[idx] = torch.randint(0, 9, (count,), generator=self._rng).to(self.device)
         self.episode_length_buf[idx] = 0
+
+
+class OppositeCueEnv(VecEnv):
+    """Vectorized delayed-response task isolating internal memory from observation feedback.
+
+    Each episode draws a context ``c in {+1, -1}``. Steps 0-1 show the cue ``[c, 1, 0]``, steps 2 to
+    ``episode_length - 3`` show ``[0, 0, 0]``, and the final two decision steps show ``[0, 0, 1]`` — identical
+    observations for both contexts. Actions have no effect on the environment state or on any later
+    observation, so neither previous actions nor the environment state can carry the context. The reward is
+    ``-|action - c|`` on decision steps and zero otherwise, with actions clipped to ``[-1, 1]``. A memoryless
+    policy cannot distinguish the contexts at decision time and its best expected return is ``-2`` per episode
+    (two decision steps at ``-1`` each); a policy that remembers the cue can reach ``0``. A ``privileged`` group
+    exposes ``[c, decision_flag]`` for optional asymmetric setups. Episodes end after a fixed horizon and are
+    treated as timeouts.
+    """
+
+    def __init__(self, num_envs: int = 16, seed: int = 0, device: str = "cpu", episode_length: int = 8) -> None:
+        """Initialize the task and reset all environments with a dedicated seeded generator."""
+        if episode_length < 5:
+            raise ValueError("episode_length must be at least 5 (2 cue steps, 1 delay step, 2 decision steps).")
+        self.num_envs = num_envs
+        self.num_actions = 1
+        self.max_episode_length = episode_length
+        self.episode_length_buf = torch.zeros(num_envs, dtype=torch.long, device=device)
+        self.device = device
+        self.cfg = {"seed": seed, "episode_length": episode_length}
+        self._rng = torch.Generator().manual_seed(seed)
+        self._cue_length = 2
+        self._decision_start = episode_length - 2
+        self._context = torch.zeros(num_envs, device=device)
+        self._reset_envs(torch.ones(num_envs, dtype=torch.bool, device=device))
+
+    def get_observations(self) -> TensorDict:
+        """Return the context-dependent cue observation and the privileged context observation."""
+        t = self.episode_length_buf
+        cue_phase = t < self._cue_length
+        decision = t >= self._decision_start
+        cue = torch.where(cue_phase, self._context, torch.zeros_like(self._context))
+        policy = torch.stack([cue, cue_phase.float(), decision.float()], dim=-1)
+        privileged = torch.stack([self._context, decision.float()], dim=-1)
+        return TensorDict({"policy": policy, "privileged": privileged}, batch_size=[self.num_envs], device=self.device)
+
+    def step(self, actions: torch.Tensor) -> tuple[TensorDict, torch.Tensor, torch.Tensor, dict]:
+        """Score the decision-phase action against the hidden context without any action-driven dynamics."""
+        action = actions.clamp(-1.0, 1.0).squeeze(-1)
+        decision = self.episode_length_buf >= self._decision_start
+        rewards = -(action - self._context).abs() * decision.float()
+        self.episode_length_buf += 1
+        dones = (self.episode_length_buf >= self.max_episode_length).float()
+        self._reset_envs(dones.bool())
+        return self.get_observations(), rewards, dones, {"time_outs": dones.bool()}
+
+    def _reset_envs(self, mask: torch.Tensor) -> None:
+        """Resample the context sign for the masked environments."""
+        idx = mask.nonzero(as_tuple=True)[0]
+        count = idx.numel()
+        if count == 0:
+            return
+        signs = torch.randint(0, 2, (count,), generator=self._rng).float() * 2.0 - 1.0
+        self._context[idx] = signs.to(self.device)
+        self.episode_length_buf[idx] = 0
+
+
+def memoryless_baseline_returns(seeds: list[int] | tuple[int, ...] = (0, 1, 2), num_envs: int = 32) -> list[dict]:
+    """Evaluate a hand-crafted memoryless counterexample on the latency-cue task.
+
+    While the cue is visible, the policy drives the position toward the goal-side boundary of a 0.001 grid;
+    afterwards it reads the grid alignment to recover the goal sign and moves toward it. It uses only the current
+    observation, no hidden state and no privileged information. This counterexample falsifies the claim that the
+    latency-cue task requires internal memory; it is not a learning algorithm and does not participate in model
+    rankings. Evaluation uses the same fresh seeds as ``evaluate_policy``.
+    """
+    rows = []
+    for seed in seeds:
+        env = LatencyCueEnv(num_envs=num_envs, seed=10_000 + seed)
+        obs = env.get_observations()
+        returns = torch.zeros(num_envs)
+        with torch.no_grad():
+            for _ in range(env.max_episode_length):
+                pos, cue, visible = obs["policy"].unbind(1)
+                grid = (1000 * pos).round()
+                aligned = (grid - 1000 * pos).abs() < 2e-4
+                target = torch.where(cue > 0, (1000 * pos).floor() + 100, (1000 * pos).ceil() - 100)
+                action = torch.where(
+                    visible.bool(), target / 100 - 10 * pos, torch.where(aligned, (pos.sign() - pos) * 10, 0.0)
+                )
+                obs, rewards, _, _ = env.step(action[:, None])
+                returns += rewards
+        rows.append({"baseline": "memoryless", "seed": seed, "eval_return": returns.mean().item()})
+    return rows
+
+
+def structural_memory_probe() -> dict:
+    """Untrained structural check that the module can carry opposite-cue information to identical observations.
+
+    Feeds opposite cues to two environments, then identical decision-time observations. With retained state the
+    outputs must differ; with the state zeroed before the decision step they must be identical. This checks
+    structural capacity only, not policy learning or task performance.
+    """
+    torch.manual_seed(0)
+    module = GatedDeltaNet(3, 16, 1, 4).double()
+    cues = torch.zeros(2, 3, dtype=torch.float64)
+    cues[0, 0], cues[1, 0], cues[:, 1] = 1.0, -1.0, 1.0
+    decision = torch.zeros(2, 3, dtype=torch.float64)
+    decision[:, 2] = 1.0
+    with torch.no_grad():
+        module.reset()
+        module(cues)
+        retained = module(decision)[0]
+        module.reset()
+        module(cues)
+        module.reset()
+        zeroed = module(decision)[0]
+    return {
+        "retained_outputs_differ": not torch.allclose(retained[0], retained[1], atol=1e-8),
+        "zeroed_outputs_identical": torch.allclose(zeroed[0], zeroed[1], atol=1e-12),
+    }
 
 
 def make_train_cfg(model_type: str, num_steps: int) -> dict:
@@ -174,14 +326,68 @@ def evaluate_policy(runner: OnPolicyRunner, eval_seed: int, num_envs: int = 32) 
     return returns.mean().item(), num_envs * env.max_episode_length / elapsed
 
 
+def evaluate_memory_control(
+    runner: OnPolicyRunner, eval_seed: int, num_envs: int = 32, zero_state_each_step: bool = False
+) -> tuple[float, float]:
+    """Evaluate deterministic returns on the memory control, optionally zeroing the state before every step.
+
+    Zeroing the hidden state each step is a causal intervention: it removes any information carried from the cue
+    phase while leaving the trained weights and the observation stream unchanged. For non-recurrent models the
+    reset is a no-op.
+
+    Returns:
+        Mean episode return and inference throughput in environment steps per second.
+    """
+    env = OppositeCueEnv(num_envs=num_envs, seed=eval_seed)
+    policy = runner.get_inference_policy(device="cpu")
+    policy.reset()
+    obs = env.get_observations()
+    returns = torch.zeros(num_envs)
+    start = time.perf_counter()
+    with torch.no_grad():
+        for _ in range(env.max_episode_length):
+            if zero_state_each_step:
+                policy.reset()
+            actions = policy(obs)
+            obs, rewards, _, _ = env.step(actions)
+            returns += rewards
+    elapsed = time.perf_counter() - start
+    return returns.mean().item(), num_envs * env.max_episode_length / elapsed
+
+
 def export_and_verify(runner: OnPolicyRunner, export_dir: str) -> None:
-    """Export the policy to JIT and ONNX and verify the JIT readback reproduces multi-step inference."""
-    runner.export_policy_to_jit(export_dir)
+    """Export the policy and verify export readback reproduces multi-step inference.
+
+    ONNX export always runs. JIT export and its multi-step readback run only when ``torch.jit.script`` is
+    available (it is removed in torch 2.16); otherwise the JIT part is skipped with an explicit message and,
+    for Gated DeltaNet policies, the ONNX wrapper's explicit-state readback is verified instead. Training and
+    ONNX export remain supported without TorchScript.
+    """
     runner.export_policy_to_onnx(export_dir)
-    jit_model = torch.jit.load(os.path.join(export_dir, "policy.pt"))
-    jit_model.reset()
     env = LatencyCueEnv(num_envs=1, seed=123)
     policy = runner.get_inference_policy(device="cpu")
+    if not hasattr(torch.jit, "script"):
+        model = runner.alg.actor
+        if hasattr(model, "gdn"):
+            onnx_model = model.as_onnx().eval()
+            policy.reset()
+            obs = env.get_observations()
+            state = torch.zeros(model.gdn.num_layers, 1, model.gdn.state_dim)
+            with torch.no_grad():
+                for _ in range(3):
+                    expected = policy(obs)
+                    out, state = onnx_model(obs["policy"], state)
+                    torch.testing.assert_close(expected, out, atol=1e-5, rtol=1e-5)
+                    obs, _, _, _ = env.step(expected)
+        print(
+            "JIT export skipped: torch.jit.script is unavailable (removed in torch 2.16). "
+            "ONNX export verified; Gated DeltaNet explicit-state readback checked.",
+            flush=True,
+        )
+        return
+    runner.export_policy_to_jit(export_dir)
+    jit_model = torch.jit.load(os.path.join(export_dir, "policy.pt"))
+    jit_model.reset()
     policy.reset()
     obs = env.get_observations()
     with torch.no_grad():
@@ -226,29 +432,97 @@ def train_and_evaluate(
     return metrics
 
 
+def train_and_evaluate_memory_control(
+    model_type: str,
+    seed: int,
+    iterations: int,
+    num_envs: int,
+    num_steps: int,
+    log_root: str | None = None,
+) -> dict:
+    """Train one model on the memory control and evaluate with and without per-step state zeroing."""
+    torch.manual_seed(seed)
+    env = OppositeCueEnv(num_envs=num_envs, seed=seed)
+    cfg = make_train_cfg(model_type, num_steps)
+    log_dir = os.path.join(log_root, f"memctrl_{model_type}_seed{seed}") if log_root else None
+    runner = OnPolicyRunner(env, cfg, log_dir=log_dir, device="cpu")
+    start = time.perf_counter()
+    runner.learn(num_learning_iterations=iterations)
+    wall_time = time.perf_counter() - start
+    eval_return, inference_fps = evaluate_memory_control(runner, eval_seed=10_000 + seed)
+    zeroed_return, _ = evaluate_memory_control(runner, eval_seed=10_000 + seed, zero_state_each_step=True)
+    return {
+        "model": model_type,
+        "seed": seed,
+        "actor_params": sum(p.numel() for p in runner.alg.actor.parameters()),
+        "critic_params": sum(p.numel() for p in runner.alg.critic.parameters()),
+        "eval_return": eval_return,
+        "eval_return_zeroed": zeroed_return,
+        "inference_steps_per_s": inference_fps,
+        "train_wall_s": wall_time,
+        "train_env_steps_per_s": iterations * num_envs * num_steps / wall_time,
+    }
+
+
 def main() -> None:
-    """Parse arguments and run a single training or a paired-seed model comparison."""
-    parser = argparse.ArgumentParser(description="Latency-cue PPO example for the Gated DeltaNet model.")
+    """Parse arguments and run a single training, a paired-seed comparison, or a memory-control experiment."""
+    parser = argparse.ArgumentParser(description="Latency-cue and memory-control PPO examples for Gated DeltaNet.")
     parser.add_argument("--model", choices=["mlp", "gru", "gdn"], default="gdn")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     parser.add_argument("--iterations", type=int, default=80)
     parser.add_argument("--num-envs", type=int, default=16)
-    parser.add_argument("--num-steps", type=int, default=32)
+    parser.add_argument("--num-steps", type=int, default=None)
     parser.add_argument("--compare", action="store_true")
+    parser.add_argument("--memory-control", action="store_true")
+    parser.add_argument("--memoryless-baseline", action="store_true")
     parser.add_argument("--export", action="store_true")
     parser.add_argument("--log-root", type=str, default=None)
     parser.add_argument("--threads", type=int, default=2)
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
 
+    if args.memoryless_baseline:
+        rows = memoryless_baseline_returns(args.seeds)
+        for row in rows:
+            print(json.dumps(row), flush=True)
+        print("\n| baseline | seed | eval return |")
+        print("|---|---|---|")
+        for row in rows:
+            print(f"| memoryless | {row['seed']} | {row['eval_return']:.2f} |")
+        return
+
+    if args.memory_control:
+        num_steps = args.num_steps if args.num_steps is not None else 16
+        print(json.dumps({"structural_probe": structural_memory_probe()}), flush=True)
+        rows = []
+        for seed in args.seeds:
+            for model_type in ("mlp", "gru", "gdn"):
+                metrics = train_and_evaluate_memory_control(
+                    model_type, seed, args.iterations, args.num_envs, num_steps, args.log_root
+                )
+                rows.append(metrics)
+                print(json.dumps(metrics), flush=True)
+        print(
+            "\n| model | seed | params (actor+critic) | eval return | zeroed eval return "
+            "| train env steps/s | inference steps/s |"
+        )
+        print("|---|---|---|---|---|---|---|")
+        for row in rows:
+            params = row["actor_params"] + row["critic_params"]
+            print(
+                f"| {row['model']} | {row['seed']} | {params} | {row['eval_return']:.2f} "
+                f"| {row['eval_return_zeroed']:.2f} | {row['train_env_steps_per_s']:.0f} "
+                f"| {row['inference_steps_per_s']:.0f} |"
+            )
+        return
+
+    num_steps = args.num_steps if args.num_steps is not None else 32
     if args.compare:
         rows = []
         for seed in args.seeds:
             for model_type in ("mlp", "gru", "gdn"):
-                metrics = train_and_evaluate(
-                    model_type, seed, args.iterations, args.num_envs, args.num_steps, args.log_root
-                )
+                metrics = train_and_evaluate(model_type, seed, args.iterations, args.num_envs, num_steps, args.log_root)
                 rows.append(metrics)
                 print(json.dumps(metrics), flush=True)
         print("\n| model | seed | params (actor+critic) | eval return | train env steps/s | inference steps/s |")
@@ -261,7 +535,7 @@ def main() -> None:
             )
     else:
         metrics = train_and_evaluate(
-            args.model, args.seed, args.iterations, args.num_envs, args.num_steps, args.log_root, args.export
+            args.model, args.seed, args.iterations, args.num_envs, num_steps, args.log_root, args.export
         )
         print(json.dumps(metrics, indent=2))
 

@@ -61,12 +61,18 @@ Models
 
 :class:`~rsl_rl.models.gated_deltanet_model.GatedDeltaNetModel`
    A recurrent extension of the :class:`~rsl_rl.models.mlp_model.MLPModel` for partially observable settings that
-   replaces the GRU/LSTM memory with the gated delta rule of Gated Delta Networks. Each head keeps a matrix-valued
-   memory with a data-dependent gated forget factor and delta-rule write, implemented in pure PyTorch without custom
-   kernels. It uses the same hidden-state, reset, and export interfaces as the :class:`~rsl_rl.models.rnn_model.RNNModel`,
-   so it can be selected through the model configuration without changes to the algorithm. A runnable partially
-   observable example is provided in ``examples/gated_deltanet_latency_cue.py``. For more details, please check
-   `this paper <https://arxiv.org/abs/2412.06464>`__.
+   replaces the GRU/LSTM memory with a pure-PyTorch variant based on the gated delta rule of Gated Delta Networks
+   (not a reproduction of the paper's full architecture or training recipe). Each head keeps a matrix-valued
+   memory with a data-dependent gated forget factor and delta-rule write, implemented without custom kernels.
+   The state transition is contractive for identical inputs; a uniform memory bound additionally requires bounded
+   inputs and a forget factor bounded away from one (see the module documentation). It uses the same hidden-state,
+   reset, and export interfaces as the :class:`~rsl_rl.models.rnn_model.RNNModel`, so it can be selected through the
+   model configuration without changes to the algorithm. The recurrence is a sequential scan, so training
+   throughput is lower than the fused GRU/LSTM path and the per-environment state is larger. A runnable example is
+   provided in ``examples/gated_deltanet_latency_cue.py``; its latency-cue task demonstrates synthetic control and
+   PPO integration but does not isolate recurrent memory (a memoryless counterexample is included), and a separate
+   ``--memory-control`` mode provides an opposite-cue task with a state-zeroing intervention. For more details,
+   please check `this paper <https://arxiv.org/abs/2412.06464>`__.
 
 :class:`~rsl_rl.models.cnn_model.CNNModel`
    A model for mixed 1D + 2D observations. It combines an MLP pathway for 1D observations with one or more CNN encoders

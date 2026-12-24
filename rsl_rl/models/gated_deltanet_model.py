@@ -20,14 +20,23 @@ class GatedDeltaNetModel(MLPModel):
 
     This model uses a :class:`~rsl_rl.modules.GatedDeltaNet` recurrent module to process 1D observation groups before
     passing the resulting latent to an MLP. It is an alternative to :class:`~rsl_rl.models.RNNModel` for partially
-    observable settings, replacing the GRU/LSTM memory with the gated delta rule of Yang et al., "Gated Delta
-    Networks: Improving Mamba2 with Delta Rule" (arXiv:2412.06464). Observations can be normalized before being passed
-    to the recurrent module. The output of the model can be either deterministic or stochastic, in which case a
+    observable settings, replacing the GRU/LSTM memory with a pure-PyTorch variant based on the gated delta rule of
+    Yang et al., "Gated Delta Networks: Improving Mamba2 with Delta Rule" (arXiv:2412.06464); it is not a reproduction
+    of the paper's full architecture or training recipe. Observations can be normalized before being passed to the
+    recurrent module. The output of the model can be either deterministic or stochastic, in which case a
     distribution module is used to sample the outputs.
 
     The recurrent memory is carried explicitly through the same hidden-state interface as the RNN model, so the
     model works with the existing PPO rollout storage, per-environment resets, and truncated backpropagation without
-    changes to the algorithm.
+    changes to the algorithm. Like :class:`~rsl_rl.models.RNNModel`, batched policy updates require at least two
+    steps per environment (``num_steps_per_env >= 2``); single-step rollouts are not supported by the shared
+    recurrent storage and latent-squeezing semantics. Call :meth:`reset` before moving the model to another device
+    or dtype so the carried state does not keep its old device/dtype.
+
+    Overhead: the recurrent module is a sequential per-step Python scan without chunked or fused kernels, so
+    training throughput is lower than the fused GRU/LSTM path, and the per-environment hidden state holds
+    ``gdn_num_heads * head_k_dim * head_v_dim`` floats per layer, more than a GRU hidden vector. JIT export relies
+    on ``torch.jit.script``, which is removed in torch 2.16; ONNX and ``torch.export`` paths do not.
     """
 
     is_recurrent: bool = True
@@ -181,8 +190,8 @@ class _OnnxGatedDeltaNetModel(nn.Module):
 
     def get_dummy_inputs(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Return representative dummy inputs for ONNX tracing."""
-        obs = torch.zeros(1, self.input_size)
-        s_in = torch.zeros(self.num_layers, 1, self.state_dim)
+        obs = self.gdn.layers[0].q_proj.weight.new_zeros(1, self.input_size)  # type: ignore
+        s_in = self.gdn.layers[0].q_proj.weight.new_zeros(self.num_layers, 1, self.state_dim)  # type: ignore
         return (obs, s_in)
 
     @property
