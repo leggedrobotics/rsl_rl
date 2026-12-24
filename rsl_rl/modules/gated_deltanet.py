@@ -30,18 +30,24 @@ class GatedDeltaNet(nn.Module):
 
     Stability properties, distinguished carefully:
 
-    - The linear part of the update, :math:`\alpha_t (I - \beta_t k_t k_t^T)`, has eigenvalue
+    - For a single head with identical current-step inputs, the linear part of the update,
+      :math:`\alpha_t (I - \beta_t k_t k_t^T)`, is symmetric with eigenvalue
       :math:`\alpha_t (1 - \beta_t \|k_t\|^2)` along :math:`k_t` and :math:`\alpha_t` in the orthogonal
-      directions, all of magnitude at most :math:`\alpha_t < 1`. It is therefore a contraction, and two
-      memories driven by identical input sequences have differences that shrink by a factor of at most
-      :math:`\alpha_t` per step.
+      directions, all of magnitude at most :math:`\alpha_t < 1`. Its spectral norm is therefore at most
+      :math:`\alpha_t`, and the Frobenius norm of the difference between two memories driven by the same
+      input is at most :math:`\alpha_t` times its previous value. This is a per-step, per-head statement
+      about the linear update; it is not a global contraction claim for the full multi-layer network with
+      its normalization, gating, and residual connections.
     - This per-step contraction does not imply bounded memory for arbitrary inputs. With unbounded values
       :math:`v_t` the memory can grow without bound; e.g. the scalar case :math:`k = 1`,
       :math:`\alpha = \beta = 0.5`, :math:`v_t = t` gives :math:`S_t = 0.25 S_{t-1} + 0.5 t`, which grows
       linearly.
-    - A uniform bound requires the additional assumptions :math:`\|v_t\| \le V` and
-      :math:`\alpha_t \le \rho < 1` for all steps, under which
-      :math:`\|S_t\|_F \le \rho^t \|S_0\|_F + V / (1 - \rho)`.
+    - A sufficient condition for a uniform bound is :math:`\|v_t\| \le V` and :math:`\alpha_t \le \rho < 1`
+      for all steps, under which
+      :math:`\|S_t\|_F \le \rho^t \|S_0\|_F + V (1 - \rho^t) / (1 - \rho) \le \rho^t \|S_0\|_F + V / (1 - \rho)`.
+      The condition is not necessary: bounded memory can persist even as :math:`\alpha_t \to 1`, e.g. the
+      scalar case :math:`k = v = 1`, :math:`\beta = 1/2`, :math:`\alpha_t = 1 / (1 + e^{-t})` keeps
+      :math:`S_t \in [0, 1]` from zero initialization.
 
     These statements are in exact arithmetic; floating-point rounding is not covered by them.
 

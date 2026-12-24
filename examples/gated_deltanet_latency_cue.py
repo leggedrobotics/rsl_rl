@@ -28,6 +28,15 @@ Overhead: the Gated DeltaNet recurrence is a sequential per-step Python scan wit
 On CPU in these examples its training throughput is several times lower than the GRU path, and its per-env
 hidden state is larger (``num_heads * head_k_dim * head_v_dim`` floats per layer).
 
+Export verification (``--export``): the ONNX file is always written; its in-memory wrapper is compared against
+the inference policy, and when ``onnxruntime`` is installed the serialized ONNX file is additionally read back
+through ONNX Runtime and compared over multiple steps including a mid-rollout reset. The JIT file is exported
+and read back only when ``torch.jit.script`` is available (removed in torch 2.16). Each backend reports file
+write, wrapper check, and serialized-file readback separately as verified or skipped with an explicit reason;
+comparison failures raise instead of being reported as skips. ``export_verified`` is true only when at least
+one serialized-file readback actually passed, so artifacts that were merely written are never claimed as
+verified.
+
 Run a single model:
 
 .. code-block:: bash
@@ -56,6 +65,7 @@ Run the memory control with the state-zeroing intervention:
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import tempfile
@@ -355,46 +365,120 @@ def evaluate_memory_control(
     return returns.mean().item(), num_envs * env.max_episode_length / elapsed
 
 
-def export_and_verify(runner: OnPolicyRunner, export_dir: str) -> None:
-    """Export the policy and verify export readback reproduces multi-step inference.
+def export_and_verify(runner: OnPolicyRunner, export_dir: str) -> dict[str, object]:
+    """Export the policy and report per-backend verification status without overstating what ran.
 
-    ONNX export always runs. JIT export and its multi-step readback run only when ``torch.jit.script`` is
-    available (it is removed in torch 2.16); otherwise the JIT part is skipped with an explicit message and,
-    for Gated DeltaNet policies, the ONNX wrapper's explicit-state readback is verified instead. Training and
-    ONNX export remain supported without TorchScript.
+    Each backend records file write, in-memory wrapper comparison, and serialized-file readback separately.
+    A file readback is ``verified`` only when the saved file is loaded and compared against the inference
+    policy over multiple steps (including a mid-rollout reset) within tolerance; a comparison mismatch raises
+    ``AssertionError`` and is never reported as a skip. A missing ``torch.jit.script`` (removed in torch 2.16)
+    or ``onnxruntime`` skips only the affected file readback with an explicit reason while the remaining
+    checks still run. ``export_verified`` is true only when at least one serialized-file readback actually
+    passed; artifacts that were written but not read back are never claimed as verified.
+
+    Returns:
+        Per-backend status dictionaries under ``onnx`` and ``jit`` plus the aggregate ``export_verified``.
     """
-    runner.export_policy_to_onnx(export_dir)
-    env = LatencyCueEnv(num_envs=1, seed=123)
+    os.makedirs(export_dir, exist_ok=True)
+    model = runner.alg.actor
     policy = runner.get_inference_policy(device="cpu")
-    if not hasattr(torch.jit, "script"):
-        model = runner.alg.actor
-        if hasattr(model, "gdn"):
-            onnx_model = model.as_onnx().eval()
-            policy.reset()
-            obs = env.get_observations()
-            state = torch.zeros(model.gdn.num_layers, 1, model.gdn.state_dim)
-            with torch.no_grad():
-                for _ in range(3):
-                    expected = policy(obs)
-                    out, state = onnx_model(obs["policy"], state)
-                    torch.testing.assert_close(expected, out, atol=1e-5, rtol=1e-5)
-                    obs, _, _, _ = env.step(expected)
-        print(
-            "JIT export skipped: torch.jit.script is unavailable (removed in torch 2.16). "
-            "ONNX export verified; Gated DeltaNet explicit-state readback checked.",
-            flush=True,
-        )
-        return
-    runner.export_policy_to_jit(export_dir)
-    jit_model = torch.jit.load(os.path.join(export_dir, "policy.pt"))
-    jit_model.reset()
+    num_steps, reset_step = 8, 4
+    try:
+        ort = importlib.import_module("onnxruntime")
+    except ImportError:
+        ort = None
+
+    runner.export_policy_to_onnx(export_dir)
+    onnx_status: dict[str, object] = {"file_written": os.path.join(export_dir, "policy.onnx")}
+    onnx_wrapper = model.as_onnx().eval()
+    dummy = onnx_wrapper.get_dummy_inputs()  # type: ignore
+    input_names: list[str] = onnx_wrapper.input_names  # type: ignore
+    session = None
+    if ort is not None:
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        session = ort.InferenceSession(str(onnx_status["file_written"]), opts, providers=["CPUExecutionProvider"])
+    max_action_diff, max_state_diff = 0.0, 0.0
+    env = LatencyCueEnv(num_envs=1, seed=123)
     policy.reset()
     obs = env.get_observations()
+    feeds = [d.clone() for d in dummy]
     with torch.no_grad():
-        for _ in range(3):
+        for step in range(num_steps):
+            if step == reset_step:
+                policy.reset()
+                feeds = [d.clone() for d in dummy]
+            feeds[0] = torch.cat([obs[g] for g in model.obs_groups], dim=-1)
             expected = policy(obs)
-            torch.testing.assert_close(expected, jit_model(obs["policy"]), atol=1e-5, rtol=1e-5)
+            wrapper_out = onnx_wrapper(*feeds)
+            wrapper_out = wrapper_out if isinstance(wrapper_out, tuple) else (wrapper_out,)
+            torch.testing.assert_close(wrapper_out[0], expected, atol=1e-5, rtol=1e-5)
+            max_action_diff = max(max_action_diff, (wrapper_out[0] - expected).abs().max().item())
+            if session is not None:
+                ort_out = session.run(None, dict(zip(input_names, [f.numpy() for f in feeds])))
+                for j, (actual, reference) in enumerate(zip(ort_out, wrapper_out)):
+                    actual_t = torch.from_numpy(actual)
+                    torch.testing.assert_close(actual_t, reference, atol=1e-5, rtol=1e-5)
+                    diff = (actual_t - reference).abs().max().item()
+                    if j == 0:
+                        max_action_diff = max(max_action_diff, diff)
+                    else:
+                        max_state_diff = max(max_state_diff, diff)
+            feeds = [feeds[0]] + [o.clone() for o in wrapper_out[1:]]
             obs, _, _, _ = env.step(expected)
+    onnx_status["wrapper_checked"] = True
+    onnx_status["max_action_diff"] = max_action_diff
+    onnx_status["max_state_diff"] = max_state_diff
+    if session is not None:
+        onnx_status["file_readback"] = "verified"
+        print(
+            f"ONNX: file written; wrapper checked; ONNX Runtime file readback verified "
+            f"(max action diff {max_action_diff:.2e}, state diff {max_state_diff:.2e}).",
+            flush=True,
+        )
+    else:
+        onnx_status["file_readback"] = "skipped"
+        onnx_status["skip_reason"] = "onnxruntime is not installed; the ONNX file was written but not read back"
+        print(f"ONNX: file written; wrapper checked; file readback skipped ({onnx_status['skip_reason']}).", flush=True)
+
+    jit_status: dict[str, object]
+    if hasattr(torch.jit, "script"):
+        runner.export_policy_to_jit(export_dir)
+        jit_status = {"file_written": os.path.join(export_dir, "policy.pt")}
+        jit_model = torch.jit.load(str(jit_status["file_written"]))
+        jit_model.reset()  # type: ignore
+        env = LatencyCueEnv(num_envs=1, seed=123)
+        policy.reset()
+        obs = env.get_observations()
+        jit_max_diff = 0.0
+        with torch.no_grad():
+            for step in range(num_steps):
+                if step == reset_step:
+                    jit_model.reset()  # type: ignore
+                    policy.reset()
+                expected = policy(obs)
+                out = jit_model(obs["policy"])
+                torch.testing.assert_close(out, expected, atol=1e-5, rtol=1e-5)
+                jit_max_diff = max(jit_max_diff, (out - expected).abs().max().item())
+                obs, _, _, _ = env.step(expected)
+        jit_status["file_readback"] = "verified"
+        jit_status["max_action_diff"] = jit_max_diff
+        print(f"JIT: file written; file readback verified (max action diff {jit_max_diff:.2e}).", flush=True)
+    else:
+        jit_status = {
+            "file_written": None,
+            "file_readback": "skipped",
+            "skip_reason": "torch.jit.script is unavailable (removed in torch 2.16)",
+        }
+        print(f"JIT: export and readback skipped ({jit_status['skip_reason']}).", flush=True)
+
+    readbacks = [onnx_status["file_readback"], jit_status["file_readback"]]
+    export_verified = "verified" in readbacks
+    print(
+        f"export_verified={export_verified} (per-backend statuses above; skipped readbacks are not verified).",
+        flush=True,
+    )
+    return {"onnx": onnx_status, "jit": jit_status, "export_verified": export_verified}
 
 
 def train_and_evaluate(
@@ -416,7 +500,7 @@ def train_and_evaluate(
     runner.learn(num_learning_iterations=iterations)
     wall_time = time.perf_counter() - start
     eval_return, inference_fps = evaluate_policy(runner, eval_seed=10_000 + seed)
-    metrics = {
+    metrics: dict[str, object] = {
         "model": model_type,
         "seed": seed,
         "actor_params": sum(p.numel() for p in runner.alg.actor.parameters()),
@@ -427,8 +511,9 @@ def train_and_evaluate(
         "train_env_steps_per_s": iterations * num_envs * num_steps / wall_time,
     }
     if export:
-        export_and_verify(runner, os.path.join(log_dir or tempfile.mkdtemp(prefix="gdn_export_"), "exported"))
-        metrics["export_verified"] = True
+        report = export_and_verify(runner, os.path.join(log_dir or tempfile.mkdtemp(prefix="gdn_export_"), "exported"))
+        metrics["export_verified"] = report["export_verified"]
+        metrics["exports"] = {"onnx": report["onnx"], "jit": report["jit"]}
     return metrics
 
 

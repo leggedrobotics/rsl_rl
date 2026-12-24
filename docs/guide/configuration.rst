@@ -797,10 +797,15 @@ Notes:
   supported by the shared recurrent storage semantics.
 - The recurrence is a sequential per-step scan without chunked or fused kernels, so training throughput is lower
   than the GRU/LSTM path, and the per-environment hidden state holds ``gdn_num_heads * head_k_dim * head_v_dim``
-  floats per layer. Memory boundedness holds under bounded inputs and a forget factor bounded away from one; see
-  :class:`~rsl_rl.modules.gated_deltanet.GatedDeltaNet` for the precise statements.
+  floats per layer. A sufficient condition for a uniform memory bound is bounded inputs and a forget factor
+  bounded away from one; the condition is not necessary, and per-step contraction alone does not bound the
+  memory for arbitrary inputs. See :class:`~rsl_rl.modules.gated_deltanet.GatedDeltaNet` for the precise
+  statements.
 - JIT export relies on ``torch.jit.script``, which is removed in torch 2.16; ONNX and ``torch.export`` paths are
-  unaffected. Call the model's ``reset`` before moving it to another device or dtype.
+  unaffected. The example's ``--export`` reports each backend separately (file written, wrapper checked,
+  serialized-file readback verified or skipped with a reason) and claims ``export_verified`` only when a file
+  readback actually passed; when ``onnxruntime`` is installed it reads back the serialized ONNX file on any
+  torch version. Call the model's ``reset`` before moving it to another device or dtype.
 
 CNNModel
 ^^^^^^^^

@@ -64,8 +64,10 @@ Models
    replaces the GRU/LSTM memory with a pure-PyTorch variant based on the gated delta rule of Gated Delta Networks
    (not a reproduction of the paper's full architecture or training recipe). Each head keeps a matrix-valued
    memory with a data-dependent gated forget factor and delta-rule write, implemented without custom kernels.
-   The state transition is contractive for identical inputs; a uniform memory bound additionally requires bounded
-   inputs and a forget factor bounded away from one (see the module documentation). It uses the same hidden-state,
+   For a single head with identical inputs the linear update shrinks state differences by at most the forget
+   factor per step; a sufficient condition for a uniform memory bound is bounded inputs and a forget factor
+   bounded away from one (not a necessary condition, and not a global contraction claim for the whole network;
+   see the module documentation). It uses the same hidden-state,
    reset, and export interfaces as the :class:`~rsl_rl.models.rnn_model.RNNModel`, so it can be selected through the
    model configuration without changes to the algorithm. The recurrence is a sequential scan, so training
    throughput is lower than the fused GRU/LSTM path and the per-environment state is larger. A runnable example is

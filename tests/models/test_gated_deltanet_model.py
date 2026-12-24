@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import importlib.util
 import pathlib
+import sys
 import tempfile
 import torch
 from tensordict import TensorDict
@@ -18,6 +20,7 @@ import pytest
 from rsl_rl.algorithms.ppo import PPO
 from rsl_rl.models import GatedDeltaNetModel, MLPModel
 from rsl_rl.modules import ResidualMLP
+from rsl_rl.runners import OnPolicyRunner
 from rsl_rl.storage import RolloutStorage
 from tests.conftest import make_obs
 
@@ -29,6 +32,12 @@ NUM_STEPS = 8
 requires_jit_script = pytest.mark.skipif(
     not hasattr(torch.jit, "script"), reason="torch.jit.script is unavailable (removed in torch 2.16)"
 )
+
+_EXAMPLE_PATH = pathlib.Path(__file__).resolve().parents[2] / "examples" / "gated_deltanet_latency_cue.py"
+_example_spec = importlib.util.spec_from_file_location("gdn_latency_cue_example", _EXAMPLE_PATH)
+assert _example_spec is not None and _example_spec.loader is not None
+example = importlib.util.module_from_spec(_example_spec)
+_example_spec.loader.exec_module(example)
 
 
 def _make_gdn_model(**kwargs: object) -> tuple[GatedDeltaNetModel, TensorDict]:
@@ -360,3 +369,99 @@ class TestPPOIntegration:
         eval_obs = make_obs(NUM_ENVS, OBS_DIM)
         torch.testing.assert_close(ppo.actor(eval_obs), restored.actor(eval_obs))
         torch.testing.assert_close(ppo.actor.get_hidden_state(), restored.actor.get_hidden_state())
+
+
+class TestExampleExportVerification:
+    """The example must report export verification per backend without claiming unexecuted readbacks."""
+
+    @staticmethod
+    def _build_runner(model_type: str = "gdn") -> OnPolicyRunner:
+        """Build an untrained runner from the example's own environment and config."""
+        env = example.LatencyCueEnv(num_envs=2, seed=0)
+        cfg = example.make_train_cfg(model_type, 4)
+        return OnPolicyRunner(env, cfg, log_dir=None, device="cpu")
+
+    @pytest.mark.parametrize("model_type", ["mlp", "gru", "gdn"])
+    def test_export_statuses_match_actual_readbacks(self, model_type: str, tmp_path: pathlib.Path) -> None:
+        """Every model reports file write, wrapper check, and readback status truthfully on this torch."""
+        runner = self._build_runner(model_type)
+        report = example.export_and_verify(runner, str(tmp_path))
+        onnx_status, jit_status = report["onnx"], report["jit"]
+        assert isinstance(onnx_status, dict) and isinstance(jit_status, dict)
+        assert (tmp_path / "policy.onnx").exists()
+        assert onnx_status["wrapper_checked"] is True
+        if importlib.util.find_spec("onnxruntime") is not None:
+            assert onnx_status["file_readback"] == "verified"
+        else:
+            assert onnx_status["file_readback"] == "skipped"
+            assert onnx_status["skip_reason"]
+        if hasattr(torch.jit, "script"):
+            assert (tmp_path / "policy.pt").exists()
+            assert jit_status["file_readback"] == "verified"
+        else:
+            assert jit_status["file_written"] is None
+            assert jit_status["file_readback"] == "skipped"
+            assert jit_status["skip_reason"]
+        expected = onnx_status["file_readback"] == "verified" or jit_status["file_readback"] == "verified"
+        assert report["export_verified"] is expected
+
+    def test_no_readback_available_is_not_verified(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With neither JIT nor ONNX Runtime available, files are written but nothing is claimed verified."""
+        monkeypatch.setitem(sys.modules, "onnxruntime", None)
+        monkeypatch.delattr(torch.jit, "script", raising=False)
+        runner = self._build_runner()
+        report = example.export_and_verify(runner, str(tmp_path))
+        onnx_status, jit_status = report["onnx"], report["jit"]
+        assert isinstance(onnx_status, dict) and isinstance(jit_status, dict)
+        assert (tmp_path / "policy.onnx").exists()
+        assert onnx_status["wrapper_checked"] is True
+        assert onnx_status["file_readback"] == "skipped"
+        assert onnx_status["skip_reason"]
+        assert jit_status["file_written"] is None
+        assert jit_status["file_readback"] == "skipped"
+        assert jit_status["skip_reason"]
+        assert report["export_verified"] is False
+
+    @requires_jit_script
+    def test_jit_only_partial_availability(self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Without ONNX Runtime the JIT readback still verifies and the ONNX skip is explicit."""
+        monkeypatch.setitem(sys.modules, "onnxruntime", None)
+        runner = self._build_runner()
+        report = example.export_and_verify(runner, str(tmp_path))
+        onnx_status, jit_status = report["onnx"], report["jit"]
+        assert isinstance(onnx_status, dict) and isinstance(jit_status, dict)
+        assert jit_status["file_readback"] == "verified"
+        assert onnx_status["file_readback"] == "skipped"
+        assert onnx_status["wrapper_checked"] is True
+        assert report["export_verified"] is True
+
+    def test_onnx_only_partial_availability(self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Without torch.jit.script the serialized ONNX readback still verifies on any model."""
+        if importlib.util.find_spec("onnxruntime") is None:
+            pytest.skip("onnxruntime is not installed")
+        monkeypatch.delattr(torch.jit, "script", raising=False)
+        runner = self._build_runner()
+        report = example.export_and_verify(runner, str(tmp_path))
+        onnx_status, jit_status = report["onnx"], report["jit"]
+        assert isinstance(onnx_status, dict) and isinstance(jit_status, dict)
+        assert onnx_status["file_readback"] == "verified"
+        assert jit_status["file_readback"] == "skipped"
+        assert jit_status["skip_reason"]
+        assert report["export_verified"] is True
+
+    def test_comparison_failure_raises_not_skipped(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A readback mismatch must raise, never be reported as a skip or a verified export."""
+        runner = self._build_runner()
+        real_policy = runner.get_inference_policy(device="cpu")
+
+        def corrupted(obs: TensorDict) -> torch.Tensor:
+            return real_policy(obs) + 1.0
+
+        corrupted.reset = real_policy.reset  # type: ignore[attr-defined]
+        monkeypatch.setattr(runner, "get_inference_policy", lambda device=None: corrupted)
+        with pytest.raises(AssertionError):
+            example.export_and_verify(runner, str(tmp_path))
