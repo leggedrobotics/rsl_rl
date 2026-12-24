@@ -20,6 +20,7 @@ from .equivariant import (
     SignedPermutation,
     SymmetricEmpiricalNormalization,
 )
+from .gated_deltanet import GatedDeltaNet
 from .mlp import MLP, ResidualMLP
 from .normalization import EmpiricalDiscountedVariationNormalization, EmpiricalNormalization
 from .rnn import RNN, HiddenState
@@ -35,6 +36,7 @@ __all__ = [
     "EquivariantGaussianDistribution",
     "EquivariantLinear",
     "EquivariantMLP",
+    "GatedDeltaNet",
     "GaussianDistribution",
     "HeteroscedasticGaussianDistribution",
     "HiddenState",

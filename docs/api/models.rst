@@ -17,6 +17,14 @@ RNN Model
    :undoc-members:
 
 
+Gated DeltaNet Model
+--------------------
+
+.. automodule:: rsl_rl.models.gated_deltanet_model
+   :members:
+   :undoc-members:
+
+
 CNN Model
 ---------
 

@@ -635,6 +635,7 @@ Different algorithms use models for different purposes. For example, :class:`~rs
 and a critic, while :class:`~rsl_rl.algorithms.distillation.Distillation` uses a student and a teacher. Even though
 their function may differ, algorithms can generally use the same underlying model classes. Available models include
 :class:`~rsl_rl.models.mlp_model.MLPModel`, :class:`~rsl_rl.models.rnn_model.RNNModel`,
+:class:`~rsl_rl.models.gated_deltanet_model.GatedDeltaNetModel`,
 :class:`~rsl_rl.models.cnn_model.CNNModel`, :class:`~rsl_rl.models.mlp_model.QMLPModel`,
 :class:`~rsl_rl.models.cnn_model.QCNNModel`, :class:`~rsl_rl.models.mlp_model_equivariant.EquivariantMLPModel`,
 and :class:`~rsl_rl.models.supermimic_actor.SuperMimicActor`.
@@ -748,6 +749,63 @@ the same configuration keys, with the addition of the following keys:
      - int
      - ``1``
      - Number of RNN layers.
+
+GatedDeltaNetModel
+^^^^^^^^^^^^^^^^^^
+
+The :class:`~rsl_rl.models.gated_deltanet_model.GatedDeltaNetModel` inherits from the
+:class:`~rsl_rl.models.mlp_model.MLPModel` and shares the same configuration keys, with the addition of the following
+keys:
+
+.. list-table::
+   :header-rows: 1
+   :class: no-wrap-type-column
+
+   * - Key
+     - Type
+     - Default
+     - Description
+   * - ``class_name``
+     - str
+     - required
+     - Model class name. Valid values: ``"GatedDeltaNetModel"``.
+   * - ...
+     - ...
+     - ...
+     - ...
+   * - ``gdn_hidden_dim``
+     - int
+     - ``256``
+     - Output dimension of the recurrent module, equal to its total value width.
+   * - ``gdn_num_layers``
+     - int
+     - ``1``
+     - Number of stacked Gated DeltaNet layers.
+   * - ``gdn_num_heads``
+     - int
+     - ``4``
+     - Number of memory heads per layer. Must divide ``gdn_hidden_dim``.
+   * - ``gdn_head_k_dim``
+     - int | None
+     - ``None``
+     - Key/query dimension per head. Defaults to ``gdn_hidden_dim // gdn_num_heads``.
+
+Notes:
+
+- ``gdn_hidden_dim`` must be at least ``gdn_num_heads`` and divisible by it.
+- Like ``RNNModel``, batched policy updates require ``num_steps_per_env >= 2``; single-step rollouts are not
+  supported by the shared recurrent storage semantics.
+- The recurrence is a sequential per-step scan without chunked or fused kernels, so training throughput is lower
+  than the GRU/LSTM path, and the per-environment hidden state holds ``gdn_num_heads * head_k_dim * head_v_dim``
+  floats per layer. A sufficient condition for a uniform memory bound is bounded inputs and a forget factor
+  bounded away from one; the condition is not necessary, and per-step contraction alone does not bound the
+  memory for arbitrary inputs. See :class:`~rsl_rl.modules.gated_deltanet.GatedDeltaNet` for the precise
+  statements.
+- JIT export relies on ``torch.jit.script``, which is removed in torch 2.16; ONNX and ``torch.export`` paths are
+  unaffected. The example's ``--export`` reports each backend separately (file written, wrapper checked,
+  serialized-file readback verified or skipped with a reason) and claims ``export_verified`` only when a file
+  readback actually passed; when ``onnxruntime`` is installed it reads back the serialized ONNX file on any
+  torch version. Call the model's ``reset`` before moving it to another device or dtype.
 
 CNNModel
 ^^^^^^^^

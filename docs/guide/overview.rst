@@ -59,6 +59,23 @@ Models
    recurrent network can be either a Long Short-Term Memory (LSTM) or a Gated Recurrent Unit (GRU). Its output is passed
    through the MLP to produce the final output.
 
+:class:`~rsl_rl.models.gated_deltanet_model.GatedDeltaNetModel`
+   A recurrent extension of the :class:`~rsl_rl.models.mlp_model.MLPModel` for partially observable settings that
+   replaces the GRU/LSTM memory with a pure-PyTorch variant based on the gated delta rule of Gated Delta Networks
+   (not a reproduction of the paper's full architecture or training recipe). Each head keeps a matrix-valued
+   memory with a data-dependent gated forget factor and delta-rule write, implemented without custom kernels.
+   For a single head with identical inputs the linear update shrinks state differences by at most the forget
+   factor per step; a sufficient condition for a uniform memory bound is bounded inputs and a forget factor
+   bounded away from one (not a necessary condition, and not a global contraction claim for the whole network;
+   see the module documentation). It uses the same hidden-state,
+   reset, and export interfaces as the :class:`~rsl_rl.models.rnn_model.RNNModel`, so it can be selected through the
+   model configuration without changes to the algorithm. The recurrence is a sequential scan, so training
+   throughput is lower than the fused GRU/LSTM path and the per-environment state is larger. A runnable example is
+   provided in ``examples/gated_deltanet_latency_cue.py``; its latency-cue task demonstrates synthetic control and
+   PPO integration but does not isolate recurrent memory (a memoryless counterexample is included), and a separate
+   ``--memory-control`` mode provides an opposite-cue task with a state-zeroing intervention. For more details,
+   please check `this paper <https://arxiv.org/abs/2412.06464>`__.
+
 :class:`~rsl_rl.models.cnn_model.CNNModel`
    A model for mixed 1D + 2D observations. It combines an MLP pathway for 1D observations with one or more CNN encoders
    for 2D observations. Each 2D observation group is encoded with a separate CNN encoder that can be configured
