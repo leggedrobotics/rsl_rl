@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 import pathlib
+import re
 import torch
 
 import pytest
@@ -111,6 +112,22 @@ def test_statistics_are_separate_from_losses(tmp_path: pathlib.Path, capsys: pyt
         assert category not in output
     assert "entropy loss:" not in output
     assert "q_value loss:" not in output
+
+
+def test_eta_only_uses_iterations_of_current_run(tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The ETA is not affected by the time spent in previous training runs of the same runner."""
+    logger = _make_logger(tmp_path)
+    times = {"collect_time": 0.5, "learn_time": 0.5, "loss_dict": {}, "stats_dict": {}}
+    for it in range(10):
+        logger.log(it=it, start_it=0, total_it=10, **times)
+
+    logger.init_logging_writer()
+    capsys.readouterr()
+    logger.log(it=10, start_it=10, total_it=20, **times)
+
+    output = capsys.readouterr().out
+    assert re.search(r"ETA: 0:00:09\n", output)
+    assert re.search(r"Time elapsed: 0:00:11\n", output)
 
 
 class TestVideoUpload:

@@ -44,6 +44,7 @@ class Logger:
         self.git_status_repos = [rsl_rl.__file__]
         self.tot_timesteps = 0
         self.tot_time = 0
+        self.tot_time_at_start = 0
 
         self.writer: LogWriter | None = None
         self.uploaded_videos: set[pathlib.Path] = set()
@@ -70,6 +71,7 @@ class Logger:
             ``"wandb"`` and ``"neptune"`` are deprecated; use ``"WandbLogWriter"`` and ``"NeptuneLogWriter"`` in the
             dict form instead. ``"tensorboard"`` (the default) is still accepted as a plain string.
         """
+        self.tot_time_at_start = self.tot_time
         if self.log_dir is not None and not self.disable_logs:
             logger_cfg = self.cfg.get("logger", "tensorboard")
             writer_name = logger_cfg if isinstance(logger_cfg, str) else logger_cfg["class_name"]
@@ -275,7 +277,7 @@ class Logger:
             # Print footer
             done_it = it + 1 - start_it
             remaining_it = total_it - start_it - done_it
-            eta = self.tot_time / done_it * remaining_it
+            eta = (self.tot_time - self.tot_time_at_start) / done_it * remaining_it
             log_string += (
                 f"""{"-" * width}\n"""
                 f"""{"Iteration time:":>{pad}} {iteration_time:.2f}s\n"""
