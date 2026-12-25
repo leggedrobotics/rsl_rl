@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import git
 import numpy as np
 import pathlib
 import torch
@@ -206,6 +207,22 @@ def test_latest_image_of_each_tag_is_logged_once(tmp_path: pathlib.Path) -> None
     assert pixel_image.dtype == np.uint8
     np.testing.assert_array_equal(grid_image, latest.float().numpy())
     np.testing.assert_array_equal(pixel_image, pixels.numpy())
+
+
+def test_git_diff_with_non_utf8_text_is_stored(tmp_path: pathlib.Path) -> None:
+    """Uncommitted changes to a file that is not UTF-8 encoded are stored byte for byte."""
+    file = tmp_path / "repo" / "cfg.py"
+    repo = git.Repo.init(file.parent)
+    file.write_bytes(b"angle = 45\n")
+    repo.index.add([str(file)])
+    repo.index.commit("Initial commit", author=git.Actor("test", ""), committer=git.Actor("test", ""))
+    file.write_bytes(b"angle = 45  # 45\xb0\n")
+
+    logger = _make_logger(tmp_path / "logs")
+    logger.git_status_repos = [str(file)]
+    (diff_file,) = logger._store_code_state()
+
+    assert b"+angle = 45  # 45\xb0" in pathlib.Path(diff_file).read_bytes()
 
 
 class TestTimeSeries:
