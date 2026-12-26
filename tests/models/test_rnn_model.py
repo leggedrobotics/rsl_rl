@@ -52,7 +52,9 @@ def test_custom_network_forward_and_export() -> None:
     model.eval()
     model.reset()
     expected = model(obs[:1]).detach()
-    exported = torch.jit.script(model.as_jit())
+    exported = model.as_jit()
+    if hasattr(torch.jit, "script"):
+        exported = torch.jit.script(exported)
     exported.reset()
     torch.testing.assert_close(exported(obs["policy"][:1]), expected)
 
@@ -188,6 +190,7 @@ class TestSequentialConsistency:
         )
 
 
+@pytest.mark.skipif(not hasattr(torch.jit, "script"), reason="TorchScript export requires PyTorch < 2.16")
 class TestRNNModelJITExport:
     """Tests for JIT export fidelity of RNN models."""
 

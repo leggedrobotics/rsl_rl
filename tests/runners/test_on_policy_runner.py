@@ -398,6 +398,16 @@ class TestLoggingWriterLifecycle:
         assert runner.logger.writer.calls == ["stop"]
 
 
+def test_jit_export_without_torchscript(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report compatible export options before creating the output directory."""
+    runner = _build_runner()
+    monkeypatch.delattr(torch.jit, "script", raising=False)
+    with pytest.raises(RuntimeError, match="export_policy_to_onnx"):
+        runner.export_policy_to_jit(str(tmp_path / "export"))
+    assert not (tmp_path / "export").exists()
+
+
+@pytest.mark.skipif(not hasattr(torch.jit, "script"), reason="TorchScript export requires PyTorch < 2.16")
 def test_jit_export_uses_evaluation_mode(tmp_path: pathlib.Path) -> None:
     """Deployment modules use evaluation-mode statistics."""
     runner = _build_runner()
