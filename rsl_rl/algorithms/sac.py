@@ -180,9 +180,9 @@ class SAC:
         # Entropy parameters
         self.target_entropy = -float(actor.distribution.output_dim) if target_entropy is None else target_entropy
         if target_entropy is None and target_entropy_std is not None:
-            self.target_entropy = (
-                0.5 * actor.distribution.output_dim * math.log(2 * math.pi * math.e * target_entropy_std**2)
-            )
+            action_dim = actor.distribution.output_dim
+            log_scale = torch.log(actor.distribution.range_scale).expand(action_dim).sum().item()
+            self.target_entropy = 0.5 * action_dim * math.log(2 * math.pi * math.e * target_entropy_std**2) + log_scale
 
         # Categorical critic parameters
         self.critic_loss_type = critic_loss_type
