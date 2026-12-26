@@ -485,3 +485,19 @@ def test_recurrent_models_are_rejected(role: str) -> None:
     message = "does not yet support recurrent models" if role == "actor" else "requires QMLPModel or QCNNModel critics"
     with pytest.raises(ValueError, match=message):
         SAC.construct_algorithm(env.get_observations(), env, cfg, "cpu")
+
+
+@pytest.mark.parametrize("bounds", [(-0.25, 0.25), ([-1.0, 0.0, -2.0, 1.0], [3.0, 1.0, 6.0, 5.0])])
+def test_sac_entropy_error_is_invariant_to_action_scaling(bounds: tuple) -> None:
+    """The temperature update should see the same entropy error in different action units."""
+
+    def entropy_error(action_range: tuple) -> float:
+        cfg = _make_train_cfg()
+        cfg["actor"]["distribution_cfg"]["action_range"] = action_range
+        alg = OffPolicyRunner(DummyEnv(), cfg).alg
+        distribution = alg.actor.distribution
+        distribution.update(torch.zeros(1, 2, distribution.output_dim))
+        actions = distribution.sample(noise=torch.ones(1, distribution.output_dim))
+        return -distribution.log_prob(actions).item() - alg.target_entropy
+
+    assert entropy_error(bounds) == pytest.approx(entropy_error((-1.0, 1.0)), abs=1e-6)

@@ -355,7 +355,9 @@ SAC
    * - ``target_entropy_std``
      - float | None
      - ``0.15``
-     - Gaussian standard deviation used to compute the target entropy. Only used if ``target_entropy`` is ``None``.
+     - Gaussian standard deviation before squashing. The Gaussian entropy target includes the sum of the log
+       half-widths of the action bounds to match the units of the sampled log probabilities. Only used if
+       ``target_entropy`` is ``None``.
    * - ``critic_loss_type``
      - str
      - ``"categorical"``
