@@ -191,7 +191,13 @@ class OnPolicyRunner:
         return self.alg.get_policy().to(device)  # type: ignore
 
     def export_policy_to_jit(self, path: str, filename: str = "policy.pt") -> None:
-        """Export the model to a Torch JIT file."""
+        """Export the model to a Torch JIT file on PyTorch versions with TorchScript support."""
+        if not hasattr(torch.jit, "script"):
+            raise RuntimeError(
+                "PyTorch 2.16 removed TorchScript export. Use export_policy_to_onnx() for ONNX deployment "
+                "or install PyTorch < 2.16 to export a TorchScript policy."
+            )
+
         jit_model = self.alg.get_policy().as_jit()
         jit_model.to("cpu")
         jit_model.eval()

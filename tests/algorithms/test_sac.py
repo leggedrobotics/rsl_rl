@@ -120,12 +120,13 @@ def test_cnn_sac_training_and_export(
     torch.testing.assert_close(restored.alg.actor(obs).cpu(), expected)
     for source, target in zip(alg.critics, restored.alg.critics):
         torch.testing.assert_close(source(obs, actions), target(obs, actions))
-    runner.export_policy_to_jit(str(tmp_path))
     runner.export_policy_to_onnx(str(tmp_path))
-    scripted = torch.jit.load(str(tmp_path / "policy.pt"))
     vector = torch.empty(4, 0) if image_only else obs["policy"].cpu()
-    actual = scripted(vector, [obs["image"].cpu()]) if actor == "CNNModel" else scripted(vector)
-    torch.testing.assert_close(actual, expected)
+    if hasattr(torch.jit, "script"):
+        runner.export_policy_to_jit(str(tmp_path))
+        scripted = torch.jit.load(str(tmp_path / "policy.pt"))
+        actual = scripted(vector, [obs["image"].cpu()]) if actor == "CNNModel" else scripted(vector)
+        torch.testing.assert_close(actual, expected)
     evaluator = ReferenceEvaluator(str(tmp_path / "policy.onnx"))
     inputs = {"obs": vector[:1].numpy(), "image": obs["image"][:1].cpu().numpy()}
     actual = evaluator.run(None, {name: inputs[name] for name in evaluator.input_names})[0]
@@ -191,10 +192,11 @@ def test_standard_runner_and_direct_drive(tmp_path: Path, device: str) -> None:
     sample = restored.env.get_observations()[:1]
     with torch.inference_mode():
         expected = restored.alg.get_policy()(sample).cpu()
-    restored.export_policy_to_jit(str(tmp_path))
     restored.export_policy_to_onnx(str(tmp_path))
-    scripted = torch.jit.load(str(tmp_path / "policy.pt"))
-    torch.testing.assert_close(scripted(sample["policy"].cpu()), expected)
+    if hasattr(torch.jit, "script"):
+        restored.export_policy_to_jit(str(tmp_path))
+        scripted = torch.jit.load(str(tmp_path / "policy.pt"))
+        torch.testing.assert_close(scripted(sample["policy"].cpu()), expected)
     evaluator = ReferenceEvaluator(str(tmp_path / "policy.onnx"))
     actual = evaluator.run(None, {evaluator.input_names[0]: sample["policy"].cpu().numpy()})[0]
     torch.testing.assert_close(torch.from_numpy(actual), expected)
@@ -397,9 +399,10 @@ def test_opt_in_flash_components_and_export(network: str | None, mixed_precision
     sample = runner.env.get_observations()
     runner.alg.eval_mode()
     expected = runner.alg.get_policy()(sample)
-    runner.export_policy_to_jit(str(tmp_path))
-    scripted = torch.jit.load(str(tmp_path / "policy.pt"))
-    torch.testing.assert_close(scripted(sample["policy"]), expected)
+    if hasattr(torch.jit, "script"):
+        runner.export_policy_to_jit(str(tmp_path))
+        scripted = torch.jit.load(str(tmp_path / "policy.pt"))
+        torch.testing.assert_close(scripted(sample["policy"]), expected)
     if network == "ResidualMLP":
         runner.export_policy_to_onnx(str(tmp_path))
         evaluator = ReferenceEvaluator(str(tmp_path / "policy.onnx"))

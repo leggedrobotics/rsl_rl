@@ -64,7 +64,9 @@ def test_custom_network_forward_and_export() -> None:
 
     model.eval()
     expected = model(obs).detach()
-    exported = torch.jit.script(model.as_jit())
+    exported = model.as_jit()
+    if hasattr(torch.jit, "script"):
+        exported = torch.jit.script(exported)
     torch.testing.assert_close(exported(obs["policy"], [obs["image"]]), expected)
 
 
@@ -193,6 +195,7 @@ class TestCNNSharing:
             assert param.grad is not None, f"Shared CNN param '{name}' has no gradient after backward through model_b"
 
 
+@pytest.mark.skipif(not hasattr(torch.jit, "script"), reason="TorchScript export requires PyTorch < 2.16")
 class TestCNNModelJITExport:
     """Tests for JIT export fidelity of CNN models."""
 

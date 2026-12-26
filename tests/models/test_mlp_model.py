@@ -139,6 +139,7 @@ class TestObsGroupConcatenation:
 class TestMLPModelExport:
     """Tests for JIT export fidelity."""
 
+    @pytest.mark.skipif(not hasattr(torch.jit, "script"), reason="TorchScript export requires PyTorch < 2.16")
     def test_jit_export_model(self) -> None:
         """JIT-exported model should produce deterministic outputs matching the original."""
         actor, obs = _make_mlp_model(stochastic=True)
@@ -152,6 +153,7 @@ class TestMLPModelExport:
 
         assert torch.allclose(original_output, jit_output, atol=1e-5), "JIT stochastic export should match original"
 
+    @pytest.mark.skipif(not hasattr(torch.jit, "script"), reason="TorchScript export requires PyTorch < 2.16")
     def test_jit_export_with_normalization(self) -> None:
         """JIT export should preserve trained normalization statistics."""
         model, obs = _make_mlp_model(stochastic=True, obs_normalization=True)
@@ -258,4 +260,5 @@ def test_composed_network_distribution_initialization(distribution: str, network
     outputs = model(obs, stochastic_output=True)
     assert outputs.shape == (NUM_ENVS, NUM_ACTIONS)
     assert torch.isfinite(outputs).all()
-    torch.jit.script(model.eval().as_jit())
+    if hasattr(torch.jit, "script"):
+        torch.jit.script(model.eval().as_jit())

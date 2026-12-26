@@ -270,9 +270,12 @@ trained policy for deployment. The environment is defined by the user and must i
    runner.learn(num_learning_iterations=1500) # Specify the number of desired iterations
 
    # 5) Export the trained policy for deployment
-   runner.export_policy_to_jit("logs/my_experiment/exported", filename="policy.pt")
    runner.export_policy_to_onnx("logs/my_experiment/exported", filename="policy.onnx")
 
+
+For deployments that require a TorchScript file, use
+``runner.export_policy_to_jit("logs/my_experiment/exported", filename="policy.pt")`` with PyTorch < 2.16.
+PyTorch 2.16 removed TorchScript export. ONNX files require an ONNX-compatible runtime.
 
 A trained policy can later be loaded to continue a previous training run or to be replayed for evaluation as in the
 following replay script:
