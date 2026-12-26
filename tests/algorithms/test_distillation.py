@@ -196,6 +196,16 @@ class TestCheckpoint:
         for name, value in source.student.state_dict().items():
             torch.testing.assert_close(fresh.student.state_dict()[name], value)
 
+    def test_resume_reports_optimizer_learning_rate(self) -> None:
+        """A resumed run reports the loaded learning rate that the optimizer uses."""
+        source, _obs, _storage = _make_distillation_setup()
+        source.optimizer.param_groups[0]["lr"] = 5e-4
+        restored, _obs, _storage = _make_distillation_setup()
+
+        restored.load(source.save(), load_cfg=None, strict=True)
+
+        assert restored.learning_rate == restored.optimizer.param_groups[0]["lr"] == 5e-4
+
     @pytest.mark.parametrize("load_cfg", [None, {"teacher": True}])
     def test_load_rl_checkpoint_as_teacher(self, load_cfg: dict | None) -> None:
         """RL checkpoints load only the teacher through detection or explicit selection."""

@@ -447,6 +447,20 @@ def test_symmetry_replay_endpoints_and_actor_loss(augmentation: bool) -> None:
     assert torch.isfinite(torch.tensor(losses["symmetry"]))
 
 
+def test_resume_reports_optimizer_learning_rates() -> None:
+    """A resumed constant-schedule run reports the loaded rates that the optimizers use."""
+    source, restored = _build_sac(), _build_sac()
+    rates = {"actor": 1e-4, "critic": 2e-4, "alpha": 5e-4}
+    for name, rate in rates.items():
+        getattr(source, f"{name}_optimizer").param_groups[0]["lr"] = rate
+
+    restored.load(source.save(), load_cfg=None, strict=True)
+    _, stats = restored.update()
+
+    assert {name: stats[f"Optimizer/{name}_learning_rate"] for name in rates} == rates
+    assert restored.learning_rate == rates["critic"]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for graph capture")
 def test_cuda_graph_delayed_actor_and_resume() -> None:
     """The captured update graph can train, reload eager state and resume under the inherited runner."""
