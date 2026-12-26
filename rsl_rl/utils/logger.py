@@ -332,7 +332,7 @@ class Logger:
                     continue
                 # Write the diff file
                 print(f"Storing git diff for '{repo_name}' in: {diff_file_name}")
-                with open(diff_file_name, "x", encoding="utf-8") as f:
+                with open(diff_file_name, "x", encoding="utf-8", errors="surrogateescape") as f:
                     content = (
                         f"--- git commit ---\n{commit_hash}\n\n\n"
                         f"--- git status ---\n{repo.git.status()} \n\n\n"
