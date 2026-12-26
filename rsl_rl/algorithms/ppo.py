@@ -363,10 +363,14 @@ class PPO:
         """Broadcast model parameters to all GPUs."""
         models = [self._raw_actor, self._raw_critic]
         if self.rnd:
-            models += [self.rnd.predictor, self.rnd.target]
+            models.append(self.rnd)
         for model in models:
             for tensor in model.state_dict().values():
                 torch.distributed.broadcast(tensor, src=0)
+        if self.rnd:
+            update_counter = torch.tensor([self.rnd.update_counter], dtype=torch.long, device=self.device)
+            torch.distributed.broadcast(update_counter, src=0)
+            self.rnd.update_counter = int(update_counter.item())
 
     def reduce_parameters(self) -> None:
         """Collect gradients from all GPUs and average them.
