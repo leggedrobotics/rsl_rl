@@ -23,7 +23,7 @@ from rsl_rl.algorithms.ppo import PPO, _normalize_advantages
 from rsl_rl.storage import RolloutStorage
 from rsl_rl.utils import reduce_gradients_in_buckets
 from tests.algorithms.test_distillation import _fill_distillation_storage, _make_distillation_setup
-from tests.algorithms.test_ppo import NUM_ENVS, NUM_STEPS, OBS_DIM, _build_ppo
+from tests.algorithms.test_ppo import NUM_ENVS, NUM_STEPS, OBS_DIM, RND_CFG, _build_ppo
 from tests.conftest import make_obs
 
 _GLOO_AVAILABLE = torch.distributed.is_available() and torch.distributed.is_gloo_available()
@@ -197,6 +197,36 @@ def _ppo_worker(rank: int, world_size: int, store_file: str) -> None:
             torch.distributed.destroy_process_group()
 
 
+def _ppo_rnd_broadcast_worker(rank: int, world_size: int, store_file: str) -> None:
+    torch.manual_seed(rank + 1)
+    rnd_cfg = {**RND_CFG, "state_normalization": True, "reward_normalization": True}
+    ppo, _obs = _build_ppo(
+        schedule="fixed",
+        rnd_cfg=rnd_cfg,
+        multi_gpu_cfg={"global_rank": rank, "world_size": world_size},
+    )
+    ppo.train_mode()
+    if rank == 0:
+        seed_obs = TensorDict({"policy": torch.full((NUM_ENVS, OBS_DIM), 3.0)}, batch_size=[NUM_ENVS])
+        ppo.rnd.update_normalization(seed_obs)
+        for _ in range(3):
+            ppo.rnd.get_intrinsic_reward(seed_obs)
+
+    init_gloo(rank, world_size, store_file)
+    try:
+        ppo.broadcast_parameters()
+        for value in ppo.rnd.state_dict().values():
+            _assert_close_across_ranks(value)
+        assert ppo.rnd.update_counter == 3
+        ppo.eval_mode()
+        eval_obs = TensorDict({"policy": torch.full((NUM_ENVS, OBS_DIM), 2.0)}, batch_size=[NUM_ENVS])
+        _assert_close_across_ranks(ppo.rnd.get_intrinsic_reward(eval_obs))
+        assert ppo.rnd.weight == pytest.approx(0.25)
+    finally:
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
+
+
 def _distillation_worker(rank: int, world_size: int, store_file: str, reduce_grads: bool = True) -> None:
     init_gloo(rank, world_size, store_file)
     try:
@@ -255,6 +285,10 @@ class TestDistributedAlgorithms:
     def test_ppo_parameters_stay_in_sync(self) -> None:
         """PPO ranks that see different rollouts must still share parameters after update."""
         spawn_gloo(_ppo_worker)
+
+    def test_ppo_broadcast_synchronizes_rnd_state(self) -> None:
+        """Broadcast must synchronize RND normalizers and schedule counter alongside predictor and target weights."""
+        spawn_gloo(_ppo_rnd_broadcast_worker)
 
     def test_distillation_student_stays_in_sync(self) -> None:
         """Distillation ranks must keep the student parameters aligned after update."""
