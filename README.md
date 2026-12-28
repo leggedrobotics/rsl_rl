@@ -25,6 +25,7 @@ RSL-RL is currently used by the following robot learning libraries:
 - [Legged Gym](https://github.com/leggedrobotics/legged_gym) (built on top of NVIDIA Isaac Gym)
 - [mjlab](https://github.com/mujocolab/mjlab) (built on top of MuJoCo Warp)
 - [MuJoCo Playground](https://github.com/google-deepmind/mujoco_playground) (built on top of MuJoCo MJX and Warp)
+- [Genesis Forge](https://github.com/jgillick/genesis-forge/) (built on the Genesis simulator)
 
 ## Installation
 
