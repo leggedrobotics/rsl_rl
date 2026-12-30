@@ -459,7 +459,7 @@ class SquashedGaussianDistribution(Distribution):
 
     def init_mlp_weights(self, mlp: nn.Module) -> None:
         """Initialize the std head so that the initial standard deviation equals ``init_std``."""
-        if self.init_std is None:
+        if self.init_std is None or self.log_std_range[0] == self.log_std_range[1]:
             return
         # Invert the bounded log standard deviation mapping to initialize the output head
         log_std_min, log_std_max = self.log_std_range
