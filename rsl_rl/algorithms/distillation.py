@@ -148,7 +148,7 @@ class Distillation:
     def update(self) -> tuple[dict[str, float], dict[str, float]]:
         """Run optimization epochs over stored batches and return mean losses and statistics."""
         self.num_updates += 1
-        mean_behavior_loss = 0
+        behavior_losses = None
         loss = 0
         cnt = 0
 
@@ -168,7 +168,11 @@ class Distillation:
 
                 # Total loss
                 loss = loss + behavior_loss
-                mean_behavior_loss += behavior_loss.item()
+                if behavior_losses is None:
+                    behavior_losses = behavior_loss.new_empty(
+                        self.num_learning_epochs * self.storage.num_transitions_per_env
+                    )
+                behavior_losses[cnt] = behavior_loss.detach()
                 cnt += 1
 
                 # Gradient step
@@ -195,6 +199,10 @@ class Distillation:
         self.student.update_normalization(self.storage.observations.flatten(0, 1))  # type: ignore
 
         # Divide the loss by the number of updates
+        mean_behavior_loss = 0.0
+        if behavior_losses is not None:
+            for value in behavior_losses.tolist():
+                mean_behavior_loss += value
         mean_behavior_loss /= cnt
 
         # Construct the loss dictionary

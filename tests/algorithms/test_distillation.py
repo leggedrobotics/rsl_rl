@@ -86,6 +86,25 @@ class TestDistillationLoss:
         # Loss should generally decrease; allow some noise — check first vs last
         assert losses[-1] < losses[0], f"Loss should decrease over updates, got {losses[0]:.4f} -> {losses[-1]:.4f}"
 
+    def test_reported_loss_includes_all_epochs(self) -> None:
+        """Report the mean of the step losses across optimizer updates and epochs."""
+        alg, obs, _ = _make_distillation_setup(num_learning_epochs=2)
+        _fill_distillation_storage(alg, obs)
+        losses = []
+        loss_fn = alg.loss_fn
+
+        def record_loss(actions: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+            loss = loss_fn(actions, targets)
+            losses.append(loss.item())
+            return loss
+
+        alg.loss_fn = record_loss
+        loss_dict, _ = alg.update()
+
+        assert len(losses) == 2 * NUM_STEPS
+        assert isinstance(loss_dict["behavior"], float)
+        assert loss_dict["behavior"] == sum(losses) / len(losses)
+
     def test_gradient_accumulation_step_count(self) -> None:
         """Optimizer should step floor(num_transitions / gradient_length) times per epoch."""
         gradient_length = 4
