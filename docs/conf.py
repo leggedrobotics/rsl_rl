@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.abspath(".."))
 # Project information
 project = "RSL-RL"
 author = "The RSL-RL Developers"
-copyright = "2021-2026, ETH Zurich and NVIDIA CORPORATION"
+copyright = "2021-2027, ETH Zurich and NVIDIA CORPORATION"
 html_title = "RSL-RL"
 
 # Extensions
