@@ -13,6 +13,18 @@ import torch.nn as nn
 from torch.distributions import Beta, Normal
 
 
+def _effective_std_range(
+    std_range: list[float], log_std_range: list[float], dtype: torch.dtype
+) -> tuple[float, float, float, float]:
+    """Clamp configured std and log-std bounds so ``std`` and ``std**2`` stay finite in ``dtype``."""
+    finfo = torch.finfo(dtype)
+    min_std = max(std_range[0], math.sqrt(finfo.tiny))
+    max_std = min(std_range[1], math.sqrt(finfo.max))
+    min_log_std = max(log_std_range[0], math.log(min_std))
+    max_log_std = min(log_std_range[1], math.log(max_std))
+    return min_std, max_std, min_log_std, max_log_std
+
+
 class Distribution(nn.Module):
     """Base class for distribution modules.
 
@@ -185,9 +197,13 @@ class GaussianDistribution(Distribution):
         """Update the Gaussian distribution from MLP output."""
         mean = mlp_output
         if self.std_type == "scalar":
-            std = self.std_param.clamp(self.std_range[0], self.std_range[1])
+            min_std, max_std, _, _ = _effective_std_range(self.std_range, self.log_std_range, self.std_param.dtype)
+            std = self.std_param.clamp(min_std, max_std)
         elif self.std_type == "log":
-            log_std = self.log_std_param.clamp(self.log_std_range[0], self.log_std_range[1])
+            _, _, min_log_std, max_log_std = _effective_std_range(
+                self.std_range, self.log_std_range, self.log_std_param.dtype
+            )
+            log_std = self.log_std_param.clamp(min_log_std, max_log_std)
             std = torch.exp(log_std)
         self._distribution = Normal(mean, std)
 
@@ -288,12 +304,15 @@ class HeteroscedasticGaussianDistribution(GaussianDistribution):
 
     def update(self, mlp_output: torch.Tensor) -> None:
         """Update the Gaussian distribution from MLP output."""
+        min_std, max_std, min_log_std, max_log_std = _effective_std_range(
+            self.std_range, self.log_std_range, mlp_output.dtype
+        )
         if self.std_type == "scalar":
             mean, std = torch.unbind(mlp_output, dim=-2)
-            std = torch.clamp(std, self.std_range[0], self.std_range[1])
+            std = torch.clamp(std, min_std, max_std)
         elif self.std_type == "log":
             mean, log_std = torch.unbind(mlp_output, dim=-2)
-            log_std = torch.clamp(log_std, self.log_std_range[0], self.log_std_range[1])
+            log_std = torch.clamp(log_std, min_log_std, max_log_std)
             std = torch.exp(log_std)
         self._distribution = Normal(mean, std)
 
