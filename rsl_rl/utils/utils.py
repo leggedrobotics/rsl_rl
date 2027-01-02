@@ -522,15 +522,81 @@ def split_and_pad_trajectories(
     return padded_trajectories, trajectory_masks
 
 
+class _UnpadTrajectoryFn(torch.autograd.Function):
+    """Differentiable trajectory unpadding using direct ``index_copy_`` for unique valid indices."""
+
+    @staticmethod
+    def forward(
+        ctx: torch.autograd.function.FunctionCtx,
+        trajectories: torch.Tensor,
+        flat_idx: torch.Tensor,
+        num_steps: int,
+        num_trajs: int,
+    ) -> torch.Tensor:
+        """Gather valid trajectory elements with ``index_select``."""
+        num_envs = flat_idx.shape[0] // num_steps
+        ctx.save_for_backward(flat_idx)
+        ctx.num_steps = num_steps
+        ctx.num_trajs = num_trajs
+        return (
+            trajectories.reshape(-1, *trajectories.shape[2:])
+            .index_select(0, flat_idx)
+            .reshape(num_envs, num_steps, *trajectories.shape[2:])
+            .transpose(1, 0)
+        )
+
+    @staticmethod
+    def backward(
+        ctx: torch.autograd.function.FunctionCtx, grad_output: torch.Tensor
+    ) -> tuple[torch.Tensor, None, None, None]:
+        """Scatter gradients into the padded trajectory buffer via ``index_copy_``."""
+        (flat_idx,) = ctx.saved_tensors
+        num_steps: int = ctx.num_steps
+        num_trajs: int = ctx.num_trajs
+        grad_input = torch.zeros(
+            num_steps * num_trajs,
+            *grad_output.shape[2:],
+            dtype=grad_output.dtype,
+            device=grad_output.device,
+        )
+        grad_input.index_copy_(0, flat_idx, grad_output.transpose(1, 0).reshape(-1, *grad_output.shape[2:]))
+        return grad_input.reshape(num_steps, num_trajs, *grad_output.shape[2:]), None, None, None
+
+
+def _unpad_tensor(tensor: torch.Tensor, flat_idx: torch.Tensor, num_steps: int) -> torch.Tensor:
+    """Unpad a single trajectory tensor using precomputed flat valid indices."""
+    if torch.is_grad_enabled() and tensor.requires_grad:
+        return _UnpadTrajectoryFn.apply(tensor, flat_idx, num_steps, tensor.shape[1])
+    return (
+        tensor.reshape(-1, *tensor.shape[2:])
+        .index_select(0, flat_idx)
+        .reshape(-1, num_steps, *tensor.shape[2:])
+        .transpose(1, 0)
+    )
+
+
+def _unpad_tensordict(td: TensorDict, flat_idx: torch.Tensor, num_steps: int) -> TensorDict:
+    """Unpad a TensorDict of trajectories using precomputed flat valid indices."""
+    out_batch = [num_steps, flat_idx.shape[0] // num_steps] if num_steps > 0 else [0, 0]
+    return TensorDict(
+        {
+            key: (
+                _unpad_tensordict(val, flat_idx, num_steps)
+                if isinstance(val, TensorDict)
+                else _unpad_tensor(val, flat_idx, num_steps)
+            )
+            for key, val in td.items()
+        },
+        batch_size=out_batch,
+        device=td.device,
+    )
+
+
 def unpad_trajectories(trajectories: torch.Tensor | TensorDict, masks: torch.Tensor) -> torch.Tensor | TensorDict:
     """Do the inverse operation of `split_and_pad_trajectories()`."""
-    # Select valid steps and flatten to sequence of valid steps
-    valid_steps = trajectories.transpose(1, 0)[masks.transpose(1, 0)]
-    # Reshape back to original dimensions
+    num_steps, num_trajs = masks.shape
+    traj_idx, step_idx = masks.transpose(1, 0).nonzero(as_tuple=True)
+    flat_idx = step_idx * num_trajs + traj_idx
     if isinstance(trajectories, TensorDict):
-        # TensorDict.view() only modifies the batch size.
-        # We reshape [valid_steps] -> [number of envs, time] and then transpose back to [time, number of envs]
-        return valid_steps.view(-1, trajectories.shape[0]).transpose(1, 0)
-    else:
-        # For standard Tensors, we must explicitly handle feature dimensions in view()
-        return valid_steps.view(-1, trajectories.shape[0], *trajectories.shape[2:]).transpose(1, 0)
+        return _unpad_tensordict(trajectories, flat_idx, num_steps)
+    return _unpad_tensor(trajectories, flat_idx, num_steps)
