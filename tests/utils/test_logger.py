@@ -13,6 +13,8 @@ import torch
 
 import pytest
 
+import rsl_rl.utils.neptune_log_writer as neptune_log_writer
+import rsl_rl.utils.wandb_log_writer as wandb_log_writer
 from rsl_rl.utils import LogWriter
 from rsl_rl.utils.logger import Logger
 
@@ -220,3 +222,89 @@ class TestTimeSeries:
 
         assert "Training/mean_reward" in logger.writer.tags
         assert not any(tag.endswith("/time") for tag in logger.writer.tags)
+
+
+@pytest.mark.parametrize("method", ["stop_logging_writer", "abort_logging_writer"])
+def test_tensorboard_writer_is_closed_and_flushed(tmp_path: pathlib.Path, method: str) -> None:
+    """Stopping or aborting a TensorBoard logger closes its SummaryWriter and flushes pending events."""
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+    logger = Logger(str(tmp_path), {"store_code_state": False}, {}, 1, False, 1, 0, "cpu")
+    logger.init_logging_writer()
+    writer = logger.writer
+    assert writer is not None
+    try:
+        writer.add_scalar("Training/mean_reward", 42.0, 0)
+        getattr(logger, method)()
+        assert writer.file_writer is None
+        events = EventAccumulator(str(tmp_path)).Reload()
+        assert [(e.step, e.value) for e in events.Scalars("Training/mean_reward")] == [(0, 42.0)]
+    finally:
+        writer.close()
+
+
+def test_reinitializing_logger_closes_previous_writer(tmp_path: pathlib.Path) -> None:
+    """Calling init_logging_writer() again closes the previously active writer."""
+    logger = Logger(str(tmp_path), {"store_code_state": False}, {}, 1, False, 1, 0, "cpu")
+    logger.init_logging_writer()
+    first_writer = logger.writer
+    assert first_writer is not None
+    try:
+        logger.init_logging_writer()
+        assert first_writer.file_writer is None
+    finally:
+        first_writer.close()
+        logger.stop_logging_writer()
+
+
+def test_external_log_writers_close_summary_writer(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
+    """WandbLogWriter and NeptuneLogWriter close their TensorBoard SummaryWriter on stop and abort."""
+    wandb_calls: list[int | None] = []
+
+    class FakeWandb:
+        def init(self, **kwargs: object) -> None:
+            pass
+
+        def finish(self, exit_code: int | None = None) -> None:
+            wandb_calls.append(exit_code)
+
+    monkeypatch.setattr(wandb_log_writer, "wandb", FakeWandb(), raising=False)
+    try:
+        wandb_writer = wandb_log_writer.WandbLogWriter(str(tmp_path / "wb"), "proj")
+        wandb_writer.stop()
+        assert wandb_writer.file_writer is None
+    finally:
+        wandb_writer.close()
+
+    try:
+        wandb_writer = wandb_log_writer.WandbLogWriter(str(tmp_path / "wb_abort"), "proj")
+        wandb_writer.abort()
+        assert wandb_writer.file_writer is None
+    finally:
+        wandb_writer.close()
+    assert wandb_calls == [None, 1]
+
+    class FakeField:
+        def log(self, *args: object, **kwargs: object) -> None:
+            pass
+
+    class FakeRun:
+        def __getitem__(self, key: str) -> FakeField:
+            return FakeField()
+
+        def stop(self) -> None:
+            pass
+
+    class FakeNeptune:
+        def init_run(self, **kwargs: object) -> FakeRun:
+            return FakeRun()
+
+    monkeypatch.setattr(neptune_log_writer, "neptune", FakeNeptune(), raising=False)
+    monkeypatch.setenv("NEPTUNE_API_TOKEN", "token")
+    monkeypatch.setenv("NEPTUNE_USERNAME", "user")
+    try:
+        neptune_writer = neptune_log_writer.NeptuneLogWriter(str(tmp_path / "nep"), "proj")
+        neptune_writer.stop()
+        assert neptune_writer.file_writer is None
+    finally:
+        neptune_writer.close()

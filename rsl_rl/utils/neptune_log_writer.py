@@ -82,4 +82,7 @@ class NeptuneLogWriter(SummaryWriter, LogWriter):
 
     def stop(self) -> None:
         """Finish the active Neptune run."""
-        self.run.stop()
+        try:
+            self.run.stop()
+        finally:
+            self.close()

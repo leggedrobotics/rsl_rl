@@ -74,6 +74,9 @@ class Logger:
             logger_cfg = self.cfg.get("logger", "tensorboard")
             writer_name = logger_cfg if isinstance(logger_cfg, str) else logger_cfg["class_name"]
 
+            if self.writer is not None:
+                self.stop_logging_writer()
+
             # Handle deprecated plain string logger types for W&B and Neptune
             if writer_name == "wandb" and isinstance(logger_cfg, str):
                 warnings.warn(
@@ -303,11 +306,15 @@ class Logger:
         """Stop the logging writer."""
         if isinstance(self.writer, LogWriter):
             self.writer.stop()
+        elif self.writer is not None:
+            self.writer.close()
 
     def abort_logging_writer(self) -> None:
         """Abort the logging writer after training was interrupted."""
         if isinstance(self.writer, LogWriter):
             self.writer.abort()
+        elif self.writer is not None:
+            self.writer.close()
 
     def _store_code_state(self) -> list[str]:
         """Store the current git diff of the code repositories involved in the experiment."""
