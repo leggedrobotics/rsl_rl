@@ -101,3 +101,18 @@ def test_lazy_memory_budget_checks_minimum_window(monkeypatch: pytest.MonkeyPatc
     undersized = ReplayBuffer(2, 1000, min_steps_per_env=143, max_memory_fraction=0.5, device="cuda")
     with pytest.warns(UserWarning, match="Reducing replay"), pytest.raises(ValueError, match="143 steps"):
         undersized.add_transition(step)
+    assert undersized.num_slots == 500
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (12288, 40960))
+    undersized.add_transition(step)
+    assert undersized.num_slots == 171
+
+
+def test_memory_budget_rejection_preserves_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed memory-budget check leaves num_slots unchanged instead of corrupting replay capacity."""
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (4096, 40960))
+    step = _make_transition(0.0)
+    replay = ReplayBuffer(2, 1000, min_steps_per_env=143, max_memory_fraction=0.5, device="cpu")
+    replay.device = "cuda"
+    with pytest.warns(UserWarning, match="Reducing replay"), pytest.raises(ValueError, match="143 steps"):
+        replay._initialize_storage(step)
+    assert replay.num_slots == 500
