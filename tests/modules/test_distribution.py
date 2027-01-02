@@ -172,6 +172,33 @@ class TestGaussianDistribution:
         assert dist_fixed.log_std_param.grad is None, "Non-learnable log std should not receive gradients"
         assert torch.allclose(dist_fixed.log_std_param, torch.log(torch.full((dim,), init_std)), atol=1e-6)
 
+    @pytest.mark.parametrize("std_type", ["scalar", "log"])
+    def test_float16_update_clamps_without_overflow_or_underflow(self, std_type: str) -> None:
+        """float16 updates keep std, log_prob, entropy, kl_divergence, and gradients finite under default std_range."""
+        dim = 3
+        dist = GaussianDistribution(output_dim=dim, init_std=1.0, std_type=std_type).half()
+        dist.update(torch.zeros(2, dim, dtype=torch.float16))
+        assert torch.isfinite(dist.std).all()
+        assert (dist.std > 0).all()
+        sample = dist.sample()
+        log_p = dist.log_prob(sample)
+        entropy = dist.entropy
+        kl = dist.kl_divergence(dist.params, (torch.zeros(2, dim, dtype=torch.float16), dist.std))
+        assert torch.isfinite(sample).all()
+        assert torch.isfinite(log_p).all()
+        assert torch.isfinite(entropy).all()
+        assert torch.isfinite(kl).all()
+        log_p.sum().backward()
+        param = dist.std_param if std_type == "scalar" else dist.log_std_param
+        assert param.grad is not None and torch.isfinite(param.grad).all()
+
+        with torch.no_grad():
+            param.copy_(torch.tensor([1e-5, 1.0, 20.0], dtype=torch.float16))
+        dist.update(torch.zeros(2, dim, dtype=torch.float16))
+        assert torch.isfinite(dist.std).all()
+        assert torch.isfinite(dist.log_prob(torch.zeros(2, dim, dtype=torch.float16))).all()
+        assert torch.isfinite(dist.entropy).all()
+
 
 class TestHeteroscedasticGaussianDistribution:
     """Tests for ``HeteroscedasticGaussianDistribution``."""
@@ -252,6 +279,24 @@ class TestHeteroscedasticGaussianDistribution:
         """The minimum of std_range should be floored to 1e-6 for numerical stability."""
         dist = HeteroscedasticGaussianDistribution(output_dim=2, init_std=1.0, std_type="scalar", std_range=(0.0, 10.0))
         assert dist.std_range[0] == 1e-6
+
+    @pytest.mark.parametrize("std_type", ["scalar", "log"])
+    def test_float16_update_clamps_without_overflow_or_underflow(self, std_type: str) -> None:
+        """float16 heteroscedastic updates clamp extreme std and log_std inputs to finite positive bounds."""
+        dim = 3
+        dist = HeteroscedasticGaussianDistribution(output_dim=dim, init_std=1.0, std_type=std_type)
+        mean = torch.zeros(1, dim, dtype=torch.float16)
+        raw_std = torch.tensor([[-5.0, 1.0, 20.0]], dtype=torch.float16)
+        mlp_output = torch.stack([mean, raw_std], dim=-2).requires_grad_(True)
+
+        dist.update(mlp_output)
+        assert torch.isfinite(dist.std).all()
+        assert (dist.std > 0).all()
+        log_p = dist.log_prob(torch.zeros(1, dim, dtype=torch.float16))
+        assert torch.isfinite(log_p).all()
+        assert torch.isfinite(dist.entropy).all()
+        log_p.sum().backward()
+        assert mlp_output.grad is not None and torch.isfinite(mlp_output.grad).all()
 
 
 class TestBetaDistribution:
