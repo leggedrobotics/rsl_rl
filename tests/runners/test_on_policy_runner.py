@@ -446,3 +446,21 @@ def test_nonfinite_environment_outputs_raise_before_the_update() -> None:
     with pytest.raises(ValueError, match="rewards"):
         runner.learn(1)
     assert all(torch.equal(a, b) for a, b in zip(before, runner.alg.actor.parameters()))
+
+
+def test_final_checkpoint_is_saved_once(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The final iteration checkpoint is not saved and uploaded a second time when save_interval already saved it."""
+    cfg = _make_train_cfg()
+    cfg["save_interval"] = 2
+    cfg["logger"] = {"class_name": LifecycleRecordingWriter}
+    runner = OnPolicyRunner(DummyEnv(), cfg, log_dir=str(tmp_path), device="cpu")
+    saved_paths: list[str] = []
+    original_save = runner.save
+
+    def recording_save(path: str, infos: dict | None = None) -> None:
+        saved_paths.append(pathlib.Path(path).name)
+        original_save(path, infos)
+
+    monkeypatch.setattr(runner, "save", recording_save)
+    runner.learn(num_learning_iterations=3)
+    assert saved_paths == ["model_0.pt", "model_2.pt"]
