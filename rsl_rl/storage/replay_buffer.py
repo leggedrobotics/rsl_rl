@@ -231,6 +231,7 @@ class ReplayBuffer:
     def _initialize_storage(self, transition: ReplayBuffer.Transition) -> None:
         """Allocate replay tensors using the shapes and dtypes of the first transition."""
         # Limit capacity to the configured fraction of free GPU memory
+        num_slots = self.num_slots
         if self.max_memory_fraction is not None and torch.device(self.device).type == "cuda":
             free_memory, _ = torch.cuda.mem_get_info(torch.device(self.device))
             bytes_per_step = sum(
@@ -245,16 +246,17 @@ class ReplayBuffer:
                 )
             )
             num_affordable_steps = int(self.max_memory_fraction * free_memory) // bytes_per_step
-            if num_affordable_steps < self.num_slots:
+            if num_affordable_steps < num_slots:
                 warnings.warn(
-                    f"Reducing replay from {self.num_slots} to {num_affordable_steps} steps per environment"
+                    f"Reducing replay from {num_slots} to {num_affordable_steps} steps per environment"
                     " to fit the configured GPU memory fraction.",
                 )
-                self.num_slots = num_affordable_steps
+                num_slots = num_affordable_steps
 
         # Ensure the minimum replay window still fits
-        if self.num_slots < self.min_steps_per_env:
+        if num_slots < self.min_steps_per_env:
             raise ValueError(f"Replay capacity must hold at least {self.min_steps_per_env} steps per environment.")
+        self.num_slots = num_slots
 
         # Allocate mutable tensors even when collection runs under inference mode
         with torch.inference_mode(False):
