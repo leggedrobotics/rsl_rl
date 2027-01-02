@@ -516,6 +516,9 @@ class BetaDistribution(Distribution):
     def update(self, mlp_output: torch.Tensor) -> None:
         """Update the Beta distribution from MLP output."""
         alpha_raw, beta_raw = torch.unbind(mlp_output, dim=-2)
+        if alpha_raw.dtype in (torch.float16, torch.bfloat16):
+            alpha_raw = alpha_raw.float()
+            beta_raw = beta_raw.float()
         self._alpha = torch.nn.functional.softplus(alpha_raw) + 1.0
         self._beta = torch.nn.functional.softplus(beta_raw) + 1.0
         self._distribution = Beta(self._alpha, self._beta)
@@ -570,6 +573,8 @@ class BetaDistribution(Distribution):
         Outputs are unscaled from ``action_range`` back to ``[0, 1]`` before computing the log probability.
         The Jacobian correction for the linear rescaling is included.
         """
+        if outputs.dtype in (torch.float16, torch.bfloat16):
+            outputs = outputs.float()
         unscaled = (outputs - self._range_offset) / self._range_scale
         unscaled = unscaled.clamp(1e-6, 1.0 - 1e-6)
         # Jacobian correction: log p(y) = log p(x) - log(scale), where y = x * scale + offset
@@ -579,6 +584,12 @@ class BetaDistribution(Distribution):
         """Compute KL(old || new) between two Beta distributions."""
         old_alpha, old_beta = old_params
         new_alpha, new_beta = new_params
+        if old_alpha.dtype in (torch.float16, torch.bfloat16):
+            old_alpha = old_alpha.float()
+            old_beta = old_beta.float()
+        if new_alpha.dtype in (torch.float16, torch.bfloat16):
+            new_alpha = new_alpha.float()
+            new_beta = new_beta.float()
         return torch.distributions.kl_divergence(Beta(old_alpha, old_beta), Beta(new_alpha, new_beta)).sum(dim=-1)
 
     def init_mlp_weights(self, mlp: nn.Module) -> None:

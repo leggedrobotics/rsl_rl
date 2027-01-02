@@ -318,6 +318,37 @@ class TestBetaDistribution:
         assert mlp_output.grad is not None
         assert not torch.all(mlp_output.grad == 0)
 
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_low_precision_sampling_and_statistics_match_float32(self, dtype: torch.dtype) -> None:
+        """Half-precision Beta parameters should sample and match float32 density, entropy, and KL."""
+        dim = 2
+        dist = BetaDistribution(output_dim=dim)
+        ref = BetaDistribution(output_dim=dim)
+        raw_old = torch.tensor([[[20.0, 20.0], [20.0, 20.0]]], dtype=dtype)
+        raw_new = torch.tensor([[[100.0, 50.0], [150.0, 100.0]]], dtype=dtype, requires_grad=True)
+
+        ref.update(raw_old.float())
+        dist.update(raw_old)
+        samples = dist.sample()
+        assert (samples >= -1.0).all() and (samples <= 1.0).all()
+        torch.testing.assert_close(dist.entropy, ref.entropy, atol=1e-4, rtol=1e-4)
+        low_prec_samples = samples.to(dtype)
+        torch.testing.assert_close(
+            dist.log_prob(low_prec_samples), ref.log_prob(low_prec_samples), atol=1e-4, rtol=1e-4
+        )
+
+        old_alpha = (torch.nn.functional.softplus(raw_old[:, 0]) + 1.0).detach()
+        old_beta = (torch.nn.functional.softplus(raw_old[:, 1]) + 1.0).detach()
+        ref.update(raw_new.float())
+        dist.update(raw_new)
+        new_alpha = torch.nn.functional.softplus(raw_new[:, 0]) + 1.0
+        new_beta = torch.nn.functional.softplus(raw_new[:, 1]) + 1.0
+        kl = dist.kl_divergence((old_alpha, old_beta), (new_alpha.to(dtype), new_beta.to(dtype)))
+        ref_kl = ref.kl_divergence((old_alpha.float(), old_beta.float()), (new_alpha.detach(), new_beta.detach()))
+        torch.testing.assert_close(kl, ref_kl, atol=1e-3, rtol=1e-3)
+        kl.sum().backward()
+        assert raw_new.grad is not None and torch.isfinite(raw_new.grad).all()
+
 
 def test_squashed_gaussian_per_dimension_ranges_and_sample_gradients() -> None:
     """Both density paths match a float64 change-of-variables reference and retain gradients."""
