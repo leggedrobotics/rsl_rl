@@ -101,3 +101,44 @@ def test_lazy_memory_budget_checks_minimum_window(monkeypatch: pytest.MonkeyPatc
     undersized = ReplayBuffer(2, 1000, min_steps_per_env=143, max_memory_fraction=0.5, device="cuda")
     with pytest.warns(UserWarning, match="Reducing replay"), pytest.raises(ValueError, match="143 steps"):
         undersized.add_transition(step)
+
+
+@pytest.mark.parametrize("length", [1, 2, 4])
+def test_sample_preserves_nested_observations_and_boundaries(length: int) -> None:
+    """Flat index_select sampling handles nested TensorDict observations and length-2 boundaries."""
+    replay = ReplayBuffer(2, 10)
+    for step in range(6):
+        transition = ReplayBuffer.Transition()
+        transition.observations = TensorDict(
+            {
+                "policy": torch.full((2, 1), float(step)),
+                "nested": TensorDict({"cam": torch.full((2, 2, 2), float(step))}, batch_size=[2]),
+            },
+            batch_size=[2],
+        )
+        transition.next_observations = TensorDict(
+            {
+                "policy": torch.full((2, 1), float(step) + 100.0),
+                "nested": TensorDict({"cam": torch.full((2, 2, 2), float(step) + 100.0)}, batch_size=[2]),
+            },
+            batch_size=[2],
+        )
+        transition.actions = torch.arange(2, dtype=torch.float).unsqueeze(1)
+        transition.rewards = torch.full((2,), float(step))
+        transition.dones = torch.tensor([step in {2, 4}, False])
+        transition.terminated = torch.tensor([step in {2, 4}, False])
+        replay.add_transition(transition)
+
+    torch.manual_seed(0)
+    sample = replay.sample(64, length=length)
+    for row in range(64):
+        env_id = int(sample.actions[row, 0])
+        anchor = int(sample.rewards[row, 0])
+        valid_count = int(sample.valid[row].sum())
+        last_val = float(sample.rewards[row, valid_count - 1])
+        assert torch.equal(sample.observations["policy"][row], torch.tensor([anchor]))
+        assert torch.equal(sample.observations["nested"]["cam"][row], torch.full((2, 2), anchor))
+        assert torch.equal(sample.next_observations["nested"]["cam"][row], torch.full((2, 2), last_val + 100.0))
+        if length == 2 and env_id == 0 and anchor in {2, 4}:
+            assert valid_count == 1
+            assert not bool(sample.valid[row, 1])
