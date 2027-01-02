@@ -84,6 +84,7 @@ class OnPolicyRunner:
         # Start training
         start_it = 0 if self.current_learning_iteration is None else self.current_learning_iteration + 1
         total_it = start_it + num_learning_iterations
+        last_saved_iteration: int | None = None
         try:
             for it in range(start_it, total_it):
                 start = time.time()
@@ -141,9 +142,14 @@ class OnPolicyRunner:
                 # Save model
                 if self.logger.writer is not None and it % self.cfg["save_interval"] == 0:
                     self.save(os.path.join(self.logger.log_dir, f"model_{it}.pt"))  # type: ignore
+                    last_saved_iteration = it
 
             # Save the final model after training
-            if self.logger.writer is not None and self.current_learning_iteration is not None:
+            if (
+                self.logger.writer is not None
+                and self.current_learning_iteration is not None
+                and self.current_learning_iteration != last_saved_iteration
+            ):
                 self.save(os.path.join(self.logger.log_dir, f"model_{self.current_learning_iteration}.pt"))  # type: ignore
 
         except BaseException:
