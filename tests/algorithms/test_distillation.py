@@ -259,3 +259,61 @@ class TestDistillationMixedPrecision:
         assert torch.isfinite(torch.tensor(loss_dict["behavior"]))
         after = list(alg.student.parameters())
         assert any(not torch.equal(b, a) for b, a in zip(before, after)), "student params should change"
+
+
+def test_stochastic_student_reports_post_update_policy_std() -> None:
+    """Model/mean_policy_std reflects updated student weights and works without a preceding act()."""
+    torch.manual_seed(0)
+    obs = make_obs(NUM_ENVS, OBS_DIM)
+    obs_groups = {"student": ["policy"], "teacher": ["policy"]}
+    student = MLPModel(
+        obs,
+        obs_groups,
+        "student",
+        NUM_ACTIONS,
+        hidden_dims=[32, 32],
+        distribution_cfg={"class_name": "BetaDistribution"},
+    )
+    teacher = MLPModel(obs, obs_groups, "teacher", NUM_ACTIONS, hidden_dims=[32, 32])
+    storage = RolloutStorage("distillation", NUM_ENVS, NUM_STEPS, obs, [NUM_ACTIONS])
+    alg = Distillation(student, teacher, storage, num_learning_epochs=1, gradient_length=1, learning_rate=5e-2)
+    alg.train_mode()
+
+    _fill_distillation_storage(alg, obs)
+    _, stats = alg.update()
+    with torch.no_grad():
+        alg.student(obs, stochastic_output=True)
+        expected_std = alg.student.output_std.mean().item()
+    assert stats["Model/mean_policy_std"] == pytest.approx(expected_std, rel=1e-5)
+
+
+def test_stochastic_recurrent_student_preserves_hidden_state() -> None:
+    """Refreshing policy statistics for a recurrent stochastic student preserves its rollout hidden state."""
+    torch.manual_seed(0)
+    obs = make_obs(NUM_ENVS, OBS_DIM)
+    obs_groups = {"student": ["policy"], "teacher": ["policy"]}
+    student = RNNModel(
+        obs,
+        obs_groups,
+        "student",
+        NUM_ACTIONS,
+        hidden_dims=[32],
+        rnn_hidden_dim=16,
+        distribution_cfg={"class_name": "BetaDistribution"},
+    )
+    teacher = MLPModel(obs, obs_groups, "teacher", NUM_ACTIONS, hidden_dims=[32])
+    storage = RolloutStorage("distillation", NUM_ENVS, NUM_STEPS, obs, [NUM_ACTIONS])
+    alg = Distillation(student, teacher, storage, num_learning_epochs=1, gradient_length=1, learning_rate=5e-2)
+    alg.train_mode()
+    for _ in range(NUM_STEPS):
+        alg.act(obs)
+        alg.process_env_step(obs, torch.full((NUM_ENVS,), 5.0), torch.zeros(NUM_ENVS), {})
+
+    _, stats = alg.update()
+    expected_hidden = alg.last_student_hidden_state
+    assert expected_hidden is not None
+    torch.testing.assert_close(alg.student.get_hidden_state(), expected_hidden)
+    with torch.no_grad():
+        alg.student.reset(hidden_state=expected_hidden)
+        alg.student(obs, stochastic_output=True)
+        assert stats["Model/mean_policy_std"] == pytest.approx(alg.student.output_std.mean().item(), rel=1e-5)
