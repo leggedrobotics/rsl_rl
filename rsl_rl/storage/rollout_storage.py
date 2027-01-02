@@ -14,6 +14,64 @@ from rsl_rl.modules import HiddenState
 from rsl_rl.utils import split_and_pad_trajectories
 
 
+def _index_select_obs(observations: TensorDict, batch_idx: torch.Tensor) -> TensorDict:
+    """Gather flattened observation entries along dimension 0 using ``index_select``."""
+    return TensorDict(
+        {
+            key: _index_select_obs(val, batch_idx) if isinstance(val, TensorDict) else val.index_select(0, batch_idx)
+            for key, val in observations.items()
+        },
+        batch_size=[batch_idx.shape[0]],
+        device=observations.device,
+    )
+
+
+def _extract_trajectory_hidden_state(
+    state: torch.Tensor,
+    env_idx: torch.Tensor,
+    time_idx: torch.Tensor,
+    num_envs: int,
+) -> torch.Tensor:
+    """Gather trajectory-start hidden states into ``[num_layers, num_trajs, *state_shape]``."""
+    num_layers = state.shape[1]
+    flat_state = state.reshape(-1, *state.shape[3:])
+    if num_layers == 1:
+        flat_idx = time_idx * num_envs + env_idx
+        return flat_state.index_select(0, flat_idx).unsqueeze(0)
+    layer_offsets = torch.arange(num_layers, device=state.device) * num_envs
+    flat_idx = (
+        time_idx.unsqueeze(1) * (num_layers * num_envs) + env_idx.unsqueeze(1) + layer_offsets.unsqueeze(0)
+    ).reshape(-1)
+    return flat_state.index_select(0, flat_idx).reshape(env_idx.shape[0], num_layers, *state.shape[3:]).transpose(0, 1)
+
+
+def _extract_hidden_states(
+    saved_hidden_states: list[torch.Tensor] | None,
+    env_idx: torch.Tensor,
+    time_idx: torch.Tensor,
+    num_envs: int,
+) -> torch.Tensor | tuple[torch.Tensor, ...] | None:
+    """Gather trajectory-start hidden states once before iterating mini-batches."""
+    if saved_hidden_states is None:
+        return None
+    if len(saved_hidden_states) == 1:
+        return _extract_trajectory_hidden_state(saved_hidden_states[0], env_idx, time_idx, num_envs)
+    return tuple(_extract_trajectory_hidden_state(state, env_idx, time_idx, num_envs) for state in saved_hidden_states)
+
+
+def _slice_hidden_state(
+    hidden_state: torch.Tensor | tuple[torch.Tensor, ...] | None,
+    start: int,
+    stop: int,
+) -> HiddenState:
+    """Slice extracted trajectory hidden states along the trajectory dimension."""
+    if hidden_state is None:
+        return None
+    if isinstance(hidden_state, torch.Tensor):
+        return hidden_state[:, start:stop]
+    return tuple(state[:, start:stop] for state in hidden_state)
+
+
 class RolloutStorage:
     """Storage for the data collected during a rollout.
 
@@ -250,22 +308,20 @@ class RolloutStorage:
         advantages = self.advantages.flatten(0, 1)
         old_distribution_params = tuple(p.flatten(0, 1) for p in self.distribution_params)  # type: ignore
 
-        for epoch in range(num_epochs):
+        for _ in range(num_epochs):
             for i in range(num_mini_batches):
-                # Select the indices for the mini-batch
                 start = i * batch_size // num_mini_batches
                 stop = (i + 1) * batch_size // num_mini_batches
                 batch_idx = indices[start:stop]
 
-                # Yield the mini-batch
                 yield RolloutStorage.Batch(
-                    observations=observations[batch_idx],  # type: ignore
-                    actions=actions[batch_idx],
-                    values=values[batch_idx],
-                    advantages=advantages[batch_idx],
-                    returns=returns[batch_idx],
-                    old_actions_log_prob=old_actions_log_prob[batch_idx],
-                    old_distribution_params=tuple(p[batch_idx] for p in old_distribution_params),
+                    observations=_index_select_obs(observations, batch_idx),  # type: ignore
+                    actions=actions.index_select(0, batch_idx),
+                    values=values.index_select(0, batch_idx),
+                    advantages=advantages.index_select(0, batch_idx),
+                    returns=returns.index_select(0, batch_idx),
+                    old_actions_log_prob=old_actions_log_prob.index_select(0, batch_idx),
+                    old_distribution_params=tuple(p.index_select(0, batch_idx) for p in old_distribution_params),
                 )
 
     # For reinforcement learning with recurrent networks
@@ -279,53 +335,24 @@ class RolloutStorage:
             raise ValueError("num_mini_batches must be between 1 and the number of environments.")
         padded_obs_trajectories, trajectory_masks = split_and_pad_trajectories(self.observations, self.dones)
 
-        for ep in range(num_epochs):
-            first_traj = 0
+        dones = self.dones.squeeze(-1)
+        last_was_done = torch.zeros_like(dones, dtype=torch.bool)
+        last_was_done[1:] = dones[:-1]
+        last_was_done[0] = True
+        env_idx, time_idx = last_was_done.permute(1, 0).nonzero(as_tuple=True)
+        traj_counts = torch.bincount(env_idx, minlength=self.num_envs)
+        traj_offsets = [0, *torch.cumsum(traj_counts, dim=0).tolist()]
+
+        hidden_state_a_all = _extract_hidden_states(self.saved_hidden_state_a, env_idx, time_idx, self.num_envs)
+        hidden_state_c_all = _extract_hidden_states(self.saved_hidden_state_c, env_idx, time_idx, self.num_envs)
+
+        for _ in range(num_epochs):
             for i in range(num_mini_batches):
-                # Select the indices for the mini-batch
                 start = i * self.num_envs // num_mini_batches
                 stop = (i + 1) * self.num_envs // num_mini_batches
+                first_traj = traj_offsets[start]
+                last_traj = traj_offsets[stop]
 
-                dones = self.dones.squeeze(-1)
-                last_was_done = torch.zeros_like(dones, dtype=torch.bool)
-                last_was_done[1:] = dones[:-1]
-                last_was_done[0] = True
-                trajectories_batch_size = torch.sum(last_was_done[:, start:stop])
-                last_traj = first_traj + trajectories_batch_size
-
-                # Handle the hidden states
-                # Reshape to [num_envs, time, num layers, hidden dim]
-                # Original shape: [time, num_layers, num_envs, hidden_dim])
-                last_was_done = last_was_done.permute(1, 0)
-                # Take only time steps after dones (flattens num envs and time dimensions),
-                # take a batch of trajectories and finally reshape back to [num_layers, batch, hidden_dim]
-                if self.saved_hidden_state_a is not None:
-                    hidden_state_a_batch = [
-                        saved_hidden_state.permute(2, 0, 1, 3)[last_was_done][first_traj:last_traj]
-                        .transpose(1, 0)
-                        .contiguous()
-                        for saved_hidden_state in self.saved_hidden_state_a
-                    ]
-                    # Unwrap the single state of a GRU, keep the pair of an LSTM as a tuple
-                    hidden_state_a_batch = (
-                        hidden_state_a_batch[0] if len(hidden_state_a_batch) == 1 else tuple(hidden_state_a_batch)
-                    )
-                else:
-                    hidden_state_a_batch = None
-                if self.saved_hidden_state_c is not None:
-                    hidden_state_c_batch = [
-                        saved_hidden_state.permute(2, 0, 1, 3)[last_was_done][first_traj:last_traj]
-                        .transpose(1, 0)
-                        .contiguous()
-                        for saved_hidden_state in self.saved_hidden_state_c
-                    ]
-                    hidden_state_c_batch = (
-                        hidden_state_c_batch[0] if len(hidden_state_c_batch) == 1 else tuple(hidden_state_c_batch)
-                    )
-                else:
-                    hidden_state_c_batch = None
-
-                # Yield the mini-batch
                 yield RolloutStorage.Batch(
                     observations=padded_obs_trajectories[:, first_traj:last_traj],  # type: ignore
                     actions=self.actions[:, start:stop],
@@ -334,11 +361,12 @@ class RolloutStorage:
                     returns=self.returns[:, start:stop],
                     old_actions_log_prob=self.actions_log_prob[:, start:stop],
                     old_distribution_params=tuple(p[:, start:stop] for p in self.distribution_params),  # type: ignore
-                    hidden_states=(hidden_state_a_batch, hidden_state_c_batch),  # type: ignore
+                    hidden_states=(
+                        _slice_hidden_state(hidden_state_a_all, first_traj, last_traj),
+                        _slice_hidden_state(hidden_state_c_all, first_traj, last_traj),
+                    ),
                     masks=trajectory_masks[:, first_traj:last_traj],
                 )
-
-                first_traj = last_traj
 
     def _save_hidden_states(self, hidden_states: tuple[HiddenState, HiddenState]) -> None:
         """Save recurrent hidden states to the rollout storage."""

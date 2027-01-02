@@ -489,3 +489,94 @@ def test_invalid_partition_counts_are_rejected(recurrent: bool, num_batches: int
     generator = storage.recurrent_mini_batch_generator if recurrent else storage.mini_batch_generator
     with pytest.raises(ValueError, match="num_mini_batches"):
         list(generator(num_batches, 1))
+
+
+def test_mini_batch_generator_preserves_nested_observations() -> None:
+    """Nested TensorDict observation groups should index consistently with flat rollout tensors."""
+    num_envs, num_steps = 4, 3
+    obs = TensorDict(
+        {
+            "policy": torch.arange(num_envs, dtype=torch.float32)[:, None],
+            "nested": TensorDict({"depth": torch.arange(num_envs, dtype=torch.float32)[:, None] * 2}, [num_envs]),
+        },
+        batch_size=[num_envs],
+    )
+    storage = RolloutStorage("rl", num_envs, num_steps, obs, [1])
+    storage.observations["nested"] = TensorDict(
+        {"depth": torch.arange(num_envs * num_steps, dtype=torch.float32).reshape(num_steps, num_envs, 1) * 2},
+        batch_size=[num_steps, num_envs],
+    )
+    for step in range(num_steps):
+        ids = torch.arange(num_envs, dtype=torch.float32) + step * num_envs
+        t = RolloutStorage.Transition()
+        t.observations = TensorDict(
+            {
+                "policy": ids[:, None],
+                "nested": TensorDict({"depth": (ids * 2)[:, None]}, batch_size=[num_envs]),
+            },
+            batch_size=[num_envs],
+        )
+        t.hidden_states = (None, None)
+        t.actions = ids[:, None]
+        t.values = ids[:, None]
+        t.actions_log_prob = ids
+        t.distribution_params = (ids[:, None], torch.ones(num_envs, 1))
+        t.rewards = ids
+        t.dones = torch.zeros(num_envs)
+        storage.add_transition(t)
+    storage.returns.copy_(storage.values)
+    storage.advantages.copy_(storage.values)
+
+    batches = list(storage.mini_batch_generator(3, num_epochs=2))
+    assert len(batches) == 6
+    for batch in batches:
+        assert torch.equal(batch.observations["nested"]["depth"], batch.actions * 2)
+        assert torch.equal(batch.observations["policy"], batch.actions)
+
+
+@pytest.mark.parametrize("num_steps", [1, 4])
+def test_recurrent_mini_batch_generator_multiepoch_mixed_hidden_layers(num_steps: int) -> None:
+    """Pre-gathered trajectory hidden states stay exact across epochs for mixed-layer actor and critic states."""
+    num_envs, num_batches, num_epochs = 7, 3, 3
+    obs = TensorDict({"policy": torch.zeros(num_envs, 2)}, batch_size=[num_envs])
+    storage = RolloutStorage("rl", num_envs, num_steps, obs, [1])
+    for step in range(num_steps):
+        ids = torch.arange(num_envs, dtype=torch.float32) + step * 100
+        h_actor = (torch.arange(num_envs, dtype=torch.float32) + 1000 * step)[None, :, None].expand(2, num_envs, 3)
+        h_actor = (h_actor.clone(), (h_actor + 10).clone())
+        h_critic = (torch.arange(num_envs, dtype=torch.float32) + 5000 * step)[None, :, None].expand(1, num_envs, 3)
+        t = RolloutStorage.Transition()
+        t.observations = TensorDict({"policy": ids[:, None].expand(num_envs, 2).clone()}, batch_size=[num_envs])
+        t.actions = ids[:, None]
+        t.values = ids[:, None]
+        t.actions_log_prob = ids
+        t.distribution_params = (ids[:, None], torch.ones(num_envs, 1))
+        t.rewards = ids
+        t.dones = torch.zeros(num_envs)
+        if step == 0 and num_steps > 1:
+            t.dones[1] = 1
+        if step == 2 and num_steps > 2:
+            t.dones[5] = 1
+        t.hidden_states = (h_actor, h_critic.clone())
+        storage.add_transition(t)
+    storage.returns.copy_(storage.values)
+    storage.advantages.copy_(storage.values)
+
+    batches = list(storage.recurrent_mini_batch_generator(num_batches, num_epochs))
+    assert len(batches) == num_batches * num_epochs
+    for ep in range(num_epochs):
+        epoch_batches = batches[ep * num_batches : (ep + 1) * num_batches]
+        for batch in epoch_batches:
+            envs = batch.actions[0, :, 0].long().tolist()
+            expected_actor_0 = []
+            expected_critic = []
+            for env in envs:
+                expected_actor_0.append(float(env))
+                expected_critic.append(float(env))
+                for step in range(num_steps - 1):
+                    if storage.dones[step, env, 0]:
+                        expected_actor_0.append(float((step + 1) * 1000 + env))
+                        expected_critic.append(float((step + 1) * 5000 + env))
+            assert torch.equal(batch.hidden_states[0][0][0, :, 0], torch.tensor(expected_actor_0))
+            assert torch.equal(batch.hidden_states[0][1][0, :, 0], torch.tensor(expected_actor_0) + 10)
+            assert torch.equal(batch.hidden_states[1][0, :, 0], torch.tensor(expected_critic))
