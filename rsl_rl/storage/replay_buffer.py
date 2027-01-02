@@ -12,6 +12,22 @@ from dataclasses import dataclass
 from tensordict import TensorDict
 
 
+def _index_select_obs(observations: TensorDict, flat_idx: torch.Tensor) -> TensorDict:
+    """Gather flattened replay observation entries along dimension 0 using ``index_select``."""
+    return TensorDict(
+        {
+            key: (
+                _index_select_obs(value, flat_idx)
+                if isinstance(value, TensorDict)
+                else value.reshape(-1, *value.shape[2:]).index_select(0, flat_idx)
+            )
+            for key, value in observations.items()
+        },
+        batch_size=[flat_idx.shape[0]],
+        device=observations.device,
+    )
+
+
 class ReplayBuffer:
     """Storage for transitions collected from the environment.
 
@@ -193,39 +209,40 @@ class ReplayBuffer:
         if self.num_steps == 0:
             raise RuntimeError("Cannot sample empty replay.")
 
-        # Sample anchor steps and environments independently
         num_steps = self._num_steps_tensor
+        num_envs = self.num_envs
         anchor = (torch.rand(batch_size, device=self.device) * num_steps).long()
-        env_ids = torch.randint(self.num_envs, (batch_size,), device=self.device)
+        env_ids = torch.randint(num_envs, (batch_size,), device=self.device)
         oldest = (self._step_tensor - num_steps) % self.num_slots
 
-        # Compute the indices of sampled windows and their validity masks
         if length == 1:
-            indices = ((oldest + anchor) % self.num_slots)[:, None]
-            valid = torch.ones_like(indices, dtype=torch.bool)
+            first_flat = ((oldest + anchor) % self.num_slots) * num_envs + env_ids
+            last_flat = first_flat
+            rewards_flat = first_flat
+            valid = torch.ones((batch_size, 1), dtype=torch.bool, device=self.device)
         else:
             anchor_offsets = torch.arange(length, device=self.device)
             offsets = anchor[:, None] + anchor_offsets
             valid = offsets < num_steps
-            indices = (oldest + torch.minimum(offsets, num_steps - 1)) % self.num_slots
+            slots = (oldest + torch.minimum(offsets, num_steps - 1)) % self.num_slots
+            flat_windows = slots * num_envs + env_ids[:, None]
 
-            # Stop at episode boundaries and repeat the last valid transition at invalid positions
-            dones = self.dones[indices, env_ids[:, None]]  # type: ignore
-            alive = torch.cumprod((~dones[:, :-1]).long(), dim=1).bool()
+            dones = self.dones.reshape(-1).index_select(0, flat_windows.reshape(-1)).view(batch_size, length)  # type: ignore
+            alive = ~dones[:, :-1] if length == 2 else torch.cumprod((~dones[:, :-1]).to(torch.int32), dim=1).bool()
             valid[:, 1:] &= alive
             last_valid_offset = valid.sum(1, keepdim=True) - 1
-            indices = indices.gather(1, torch.minimum(anchor_offsets, last_valid_offset))
-        first = indices[:, 0]
-        last = indices[:, -1]
+            flat_windows = flat_windows.gather(1, torch.minimum(anchor_offsets, last_valid_offset))
+            first_flat = flat_windows[:, 0].contiguous()
+            last_flat = flat_windows[:, -1].contiguous()
+            rewards_flat = flat_windows.reshape(-1)
 
-        # Construct the batch using the first and last valid transitions of each window
         return ReplayBuffer.Batch(
-            observations=self.observations[first, env_ids],  # type: ignore
-            actions=self.actions[first, env_ids],  # type: ignore
-            rewards=self.rewards[indices, env_ids[:, None]],  # type: ignore
+            observations=_index_select_obs(self.observations, first_flat),  # type: ignore
+            actions=self.actions.reshape(-1, *self.actions.shape[2:]).index_select(0, first_flat),  # type: ignore
+            rewards=self.rewards.reshape(-1).index_select(0, rewards_flat).view(batch_size, length),  # type: ignore
             valid=valid,
-            next_observations=self.next_observations[last, env_ids],  # type: ignore
-            terminated=self.terminated[last, env_ids],  # type: ignore
+            next_observations=_index_select_obs(self.next_observations, last_flat),  # type: ignore
+            terminated=self.terminated.reshape(-1).index_select(0, last_flat),  # type: ignore
         )
 
     def _initialize_storage(self, transition: ReplayBuffer.Transition) -> None:
