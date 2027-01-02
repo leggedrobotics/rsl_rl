@@ -191,6 +191,24 @@ class Distillation:
         self.last_student_hidden_state = self.student.get_hidden_state()
         self.student.detach_hidden_state()
 
+        if self.student.distribution is not None:
+            observations = self.storage.observations[-1]  # type: ignore
+            batch_norms = [m for m in self.student.modules() if isinstance(m, nn.modules.batchnorm._BatchNorm)]
+            bn_modes = [(m.training, m.track_running_stats) for m in batch_norms]
+            try:
+                for m in batch_norms:
+                    m.training = False
+                    m.track_running_stats = False
+                with torch.no_grad():
+                    self.student.distribution.update(self.student.mlp(self.student.get_latent(observations)).detach())
+            finally:
+                for m, (training, track_running_stats) in zip(batch_norms, bn_modes):
+                    m.training = training
+                    m.track_running_stats = track_running_stats
+                if self.student.is_recurrent:
+                    self.student.reset(hidden_state=self.last_student_hidden_state)
+                    self.student.detach_hidden_state()
+
         # Update the normalizer
         self.student.update_normalization(self.storage.observations.flatten(0, 1))  # type: ignore
 
