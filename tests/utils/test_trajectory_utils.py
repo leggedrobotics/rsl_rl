@@ -199,3 +199,33 @@ class TestUnpad:
         assert output_td.shape == td.shape
         assert torch.allclose(output_td["obs_0"], obs_0)
         assert torch.allclose(output_td["obs_1"], obs_1)
+
+    def test_unpad_tensor_and_nested_tensordict_backward_gradients(self) -> None:
+        """Unpadding propagates exact gradients through Tensors and nested TensorDicts."""
+        masks = torch.tensor(
+            [
+                [True, True, True, True, True, True],
+                [True, True, True, True, True, False],
+                [False, True, False, False, False, False],
+            ],
+            dtype=torch.bool,
+        )
+        tensor = torch.randn(3, 6, 4, requires_grad=True)
+        ref_tensor = tensor.detach().clone().requires_grad_(True)
+
+        expected = ref_tensor.transpose(1, 0)[masks.transpose(1, 0)].view(-1, 3, 4).transpose(1, 0)
+        actual = unpad_trajectories(tensor, masks)
+        assert torch.equal(actual, expected)
+
+        weights = torch.randn_like(expected)
+        (expected * weights).sum().backward()
+        (actual * weights).sum().backward()
+        assert torch.equal(tensor.grad, ref_tensor.grad)
+
+        td = TensorDict({"obs": tensor.detach().clone().requires_grad_(True)}, batch_size=[3, 6])
+        td["nested"] = TensorDict({"feat": tensor.detach().clone().requires_grad_(True)}, batch_size=[3, 6])
+        out_td = unpad_trajectories(td, masks)
+        assert out_td.shape == (3, 4)
+        (out_td["obs"] * weights + out_td["nested", "feat"] * weights).sum().backward()
+        assert torch.equal(td["obs"].grad, ref_tensor.grad)
+        assert torch.equal(td["nested", "feat"].grad, ref_tensor.grad)
