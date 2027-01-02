@@ -268,3 +268,21 @@ class TestResolveRndConfig:
         # The schedule halves the weight (1.0 -> 0.5 before scaling), so it must decrease, not jump up
         assert all(abs(w - 0.02) < 1e-9 for w in weights[:2])
         assert all(abs(w - 0.01) < 1e-9 for w in weights[2:])
+
+
+def test_rnd_state_single_and_multi_group() -> None:
+    """Single-group RND state extraction avoids redundant copies while multi-group still concatenates."""
+    rnd, obs = _make_rnd()
+    single = rnd.get_rnd_state(obs)
+    assert torch.equal(single, obs["policy"])
+    assert single.data_ptr() == obs["policy"].data_ptr()
+
+    multi_obs = TensorDict({"p1": obs["policy"], "p2": obs["policy"] * 3.0}, batch_size=[NUM_ENVS])
+    multi_rnd = RandomNetworkDistillation(
+        num_states=OBS_DIM * 2,
+        obs_groups={"rnd_state": ["p1", "p2"]},
+        num_outputs=4,
+        predictor_hidden_dims=[32],
+        target_hidden_dims=[32],
+    )
+    assert torch.equal(multi_rnd.get_rnd_state(multi_obs), torch.cat([multi_obs["p1"], multi_obs["p2"]], dim=-1))

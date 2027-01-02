@@ -119,11 +119,11 @@ class MLPModel(nn.Module):
         self, obs: TensorDict, masks: torch.Tensor | None = None, hidden_state: HiddenState = None
     ) -> torch.Tensor:
         """Build the model latent by concatenating and normalizing selected observation groups."""
-        # Select and concatenate observations
-        latent = torch.cat([obs[obs_group] for obs_group in self.obs_groups], dim=-1)
-        # Normalize observations
-        latent = self.obs_normalizer(latent)
-        return latent
+        if len(self.obs_groups) == 1:
+            latent = obs[self.obs_groups[0]]
+        else:
+            latent = torch.cat([obs[obs_group] for obs_group in self.obs_groups], dim=-1)
+        return self.obs_normalizer(latent)
 
     def reset(self, dones: torch.Tensor | None = None, hidden_state: HiddenState = None) -> None:
         """Reset the internal state for recurrent models (no-op)."""
@@ -178,10 +178,10 @@ class MLPModel(nn.Module):
     def update_normalization(self, obs: TensorDict) -> None:
         """Update observation-normalization statistics from a batch of observations."""
         if self.obs_normalization and self.obs_groups:
-            # Select and concatenate observations
-            obs_list = [obs[obs_group] for obs_group in self.obs_groups]
-            mlp_obs = torch.cat(obs_list, dim=-1)
-            # Update the normalizer parameters
+            if len(self.obs_groups) == 1:
+                mlp_obs = obs[self.obs_groups[0]]
+            else:
+                mlp_obs = torch.cat([obs[obs_group] for obs_group in self.obs_groups], dim=-1)
             self.obs_normalizer.update(mlp_obs)  # type: ignore
 
     def _get_obs_dim(self, obs: TensorDict, obs_groups: dict[str, list[str]], obs_set: str) -> tuple[list[str], int]:

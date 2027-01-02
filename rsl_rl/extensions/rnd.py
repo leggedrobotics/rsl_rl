@@ -180,8 +180,10 @@ class RandomNetworkDistillation(nn.Module):
 
     def get_rnd_state(self, obs: TensorDict) -> torch.Tensor:
         """Extract and concatenate observation groups used as theRND state."""
-        obs_list = [obs[obs_group] for obs_group in self.obs_groups["rnd_state"]]
-        return torch.cat(obs_list, dim=-1)
+        obs_groups = self.obs_groups["rnd_state"]
+        if len(obs_groups) == 1:
+            return obs[obs_groups[0]]
+        return torch.cat([obs[obs_group] for obs_group in obs_groups], dim=-1)
 
     def update_normalization(self, obs: TensorDict) -> None:
         """Update state-normalization statistics from observations."""

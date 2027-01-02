@@ -259,3 +259,22 @@ def test_composed_network_distribution_initialization(distribution: str, network
     assert outputs.shape == (NUM_ENVS, NUM_ACTIONS)
     assert torch.isfinite(outputs).all()
     torch.jit.script(model.eval().as_jit())
+
+
+def test_single_group_get_latent_and_normalization() -> None:
+    """Single-group latent extraction avoids redundant copies while preserving normalization parity."""
+    obs = make_obs(NUM_ENVS, OBS_DIM)
+    model = MLPModel(obs, OBS_GROUPS, "actor", NUM_ACTIONS, hidden_dims=[16], obs_normalization=False)
+    latent = model.get_latent(obs)
+    assert torch.equal(latent, obs["policy"])
+    assert latent.data_ptr() == obs["policy"].data_ptr()
+
+    norm_model = MLPModel(obs, OBS_GROUPS, "actor", NUM_ACTIONS, hidden_dims=[16], obs_normalization=True)
+    norm_model.update_normalization(obs)
+    assert torch.equal(norm_model.get_latent(obs), norm_model.obs_normalizer(obs["policy"]))
+
+    multi_obs = TensorDict({"a": obs["policy"], "b": obs["policy"] * 2.0}, batch_size=[NUM_ENVS])
+    multi_model = MLPModel(
+        multi_obs, {"actor": ["a", "b"], "critic": ["a", "b"]}, "actor", NUM_ACTIONS, hidden_dims=[16]
+    )
+    assert torch.equal(multi_model.get_latent(multi_obs), torch.cat([multi_obs["a"], multi_obs["b"]], dim=-1))
